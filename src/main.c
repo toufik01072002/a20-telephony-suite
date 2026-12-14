@@ -266,12 +266,23 @@ int main(void) {
         return 1;
     }
     ipc_client_log_callback_register(g_state.fmt_client, log_cb, NULL);
-    if (ipc_client_open(g_state.fmt_client) < 0) return 1;
+    if (ipc_client_data_create(g_state.fmt_client) < 0) {
+        fprintf(stderr, "Erreur: ipc_client_data_create(FMT) a echoue\n");
+        return 1;
+    }
+    if (ipc_client_open(g_state.fmt_client) < 0) {
+        fprintf(stderr, "Erreur: ipc_client_open(FMT) a echoue\n");
+        return 1;
+    }
 
     g_state.rfs_client = ipc_client_create(IPC_CLIENT_TYPE_RFS);
-    if (g_state.rfs_client && ipc_client_open(g_state.rfs_client) == 0) {
+    if (g_state.rfs_client) {
+        ipc_client_log_callback_register(g_state.rfs_client, log_cb, NULL);
+        if (ipc_client_data_create(g_state.rfs_client) == 0 &&
+            ipc_client_open(g_state.rfs_client) == 0) {
         pthread_t rfs_tid;
         pthread_create(&rfs_tid, NULL, rfs_rx_loop, NULL);
+        }
     }
 
     pthread_t fmt_tid;
