@@ -39,8 +39,10 @@ jobs:
 
             cd /work
             mkdir -p dist/usr/bin dist/usr/local/bin dist/etc/telephony
+            export PKG_CONFIG_PATH=/usr/lib/pkgconfig:/usr/local/lib/pkgconfig
+            pkg-config --exists samsung-ipc alsa
             gcc -O2 -Wall src/main.c -o dist/usr/bin/a20-telephony-daemon \
-              $(pkg-config --cflags --libs libsamsung-ipc alsa) -lpthread
+              $(pkg-config --cflags --libs samsung-ipc alsa) -lpthread
 
             cp ui/telephony_app.py dist/usr/local/bin/telephony-ui
             chmod +x dist/usr/local/bin/telephony-ui
