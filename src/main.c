@@ -303,6 +303,8 @@ int main(void) {
         g_state.data_enabled = 1;
     if (system("ip -4 addr show rmnet0 2>/dev/null | grep -q 'inet '") == 0)
         g_state.data_enabled = 1;
+    if (system("ip -4 addr show rmnet0 2>/dev/null | grep -q 'inet '") == 0)
+        g_state.data_enabled = 1;
     save_state_json();
 
     unlink(SOCK_PATH);
