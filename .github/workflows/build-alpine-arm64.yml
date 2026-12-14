@@ -47,7 +47,7 @@ jobs:
             echo "===== EXACT API DEFINITIONS ====="
             for h in snd net call gprs pwr; do
               echo "----- $h.h -----"
-              grep -nE -B3 -A10 "MIC_MUTE|AUDIO_PATH|NET_SERVING|NET_REGIST|CURRENT_PLMN|CALL_STATUS|call_outgoing|GPRS_IP|IP_CONFIGURATION|MODE_SEL|PHONE_STATE" "/usr/include/samsung-ipc/$h.h" || true
+              sed -n "1,240p" "/usr/include/samsung-ipc/$h.h"
             done
             echo "===== END API DEFINITIONS ====="
 
