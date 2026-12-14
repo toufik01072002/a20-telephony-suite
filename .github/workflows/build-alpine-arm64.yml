@@ -64,6 +64,7 @@ jobs:
               libsamsung-ipc
             cd /work/libsamsung-ipc
 
+            python3 /work/scripts/add_a205w_device.py
             ./autogen.sh
             ./configure --prefix=/usr --enable-static --enable-shared
             make -j$(nproc)
