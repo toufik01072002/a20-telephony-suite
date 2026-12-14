@@ -51,7 +51,9 @@ jobs:
             done
             echo "===== END API DEFINITIONS ====="
 
-            gcc -O2 -Wall src/main.c -o dist/usr/bin/a20-telephony-daemon \
+            gcc -O2 -Wall -Isrc \
+              src/main.c src/audio_hal.c src/sms_pdu.c \
+              -o dist/usr/bin/a20-telephony-daemon \
               $(pkg-config --cflags --libs samsung-ipc alsa) -lpthread
 
             cp ui/telephony_app.py dist/usr/local/bin/telephony-ui
