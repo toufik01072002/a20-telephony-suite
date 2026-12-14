@@ -166,7 +166,6 @@ void sms_handle_incoming(struct ipc_client *client, const void *data, size_t siz
     struct ipc_sms_deliver_report_request_data rep;
     memset(&rep, 0, sizeof(rep));
     rep.type = IPC_SMS_TYPE_STATUS_REPORT;
-    rep.error = IPC_SMS_ACK_NO_ERROR;
     rep.id = hdr->id;
     ipc_client_send(client, 0, IPC_SMS_DELIVER_REPORT, IPC_TYPE_EXEC, &rep, sizeof(rep));
 }
