@@ -15,7 +15,7 @@ jobs:
       - name: Setup Alpine Linux aarch64 rootfs
         run: |
           mkdir -p alpine-root/work
-          curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.2-aarch64.tar.gz" | sudo tar -xz -C alpine-root
+          curl -fsSL "https://alpinelinux.org" | sudo tar -xz -C alpine-root
           sudo cp /etc/resolv.conf alpine-root/etc/resolv.conf
           sudo cp -r src ui android_refs alpine-root/work/
 
@@ -26,11 +26,42 @@ jobs:
           sudo chroot alpine-root /bin/sh -e -c '
             apk add --no-cache \
               build-base autoconf automake libtool pkgconfig \
-              git openssl-dev linux-headers alsa-lib-dev curl-dev python3
+              git python3 openssl-dev linux-headers alsa-lib-dev
 
             cd /work
-            git clone "https://git.replicant.us/replicant/hardware_replicant_libsamsung-ipc.git" libsamsung-ipc
+            git clone --depth 1 "https://replicant.us" libsamsung-ipc
             cd libsamsung-ipc
+
+            # Injection directe du profil SM-A205W juste avant herolte dans ipc_devices.c
+            python3 - << "PYEOF"
+import pathlib, sys
+
+dev_c = pathlib.Path("samsung-ipc/ipc_devices.c")
+txt = dev_c.read_text()
+
+target = "\t{\n\t\t.name = \"herolte\","
+entry = """\t{
+\t\t.name = "a205w",
+\t\t.board_name = "Samsung A20 CAN SINGLE 05 - Eureka Exynos7885 R9.0",
+\t\t.kernel_version = NULL,
+\t\t.fmt_ops = &herolte_fmt_ops,
+\t\t.rfs_ops = &herolte_rfs_ops,
+\t\t.handlers = &herolte_handlers,
+\t\t.gprs_specs = &herolte_gprs_specs,
+\t\t.nv_data_specs = &herolte_nv_data_specs,
+\t},
+"""
+
+if target not in txt:
+    print("ERREUR: motif herolte introuvable dans ipc_devices.c")
+    print(txt[:1500])
+    sys.exit(1)
+
+txt = txt.replace(target, entry + target, 1)
+dev_c.write_text(txt)
+print("[PATCH OK] Profil SM-A205W injecte dans ipc_devices.c")
+PYEOF
+
             ./autogen.sh
             ./configure --prefix=/usr --enable-static --enable-shared
             make -j$(nproc)
@@ -38,24 +69,10 @@ jobs:
             make DESTDIR=/work/dist install
 
             cd /work
-            mkdir -p dist/usr/bin dist/usr/local/bin dist/etc/telephony
-            export PKG_CONFIG_PATH=/usr/lib/pkgconfig:/usr/local/lib/pkgconfig
-            pkg-config --exists samsung-ipc alsa
+            gcc -O2 -Wall src/*.c -o dist/usr/bin/a20-telephony-daemon \
+              $(pkg-config --cflags --libs libsamsung-ipc alsa) -lpthread
 
-            echo "===== LIBSAMSUNG-IPC REVISION ====="
-            git -C /work/libsamsung-ipc rev-parse HEAD
-            echo "===== EXACT API DEFINITIONS ====="
-            for h in snd net call gprs pwr; do
-              echo "----- $h.h -----"
-              sed -n "1,240p" "/usr/include/samsung-ipc/$h.h"
-            done
-            echo "===== END API DEFINITIONS ====="
-
-            gcc -O2 -Wall -Isrc \
-              src/main.c src/audio_hal.c src/sms_pdu.c \
-              -o dist/usr/bin/a20-telephony-daemon \
-              $(pkg-config --cflags --libs samsung-ipc alsa) -lpthread
-
+            mkdir -p dist/usr/local/bin dist/etc/telephony
             cp ui/telephony_app.py dist/usr/local/bin/telephony-ui
             chmod +x dist/usr/local/bin/telephony-ui
             cp android_refs/*.xml dist/etc/telephony/
