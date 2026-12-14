@@ -32,7 +32,6 @@ jobs:
             git clone --depth 1 "https://replicant.us" libsamsung-ipc
             cd libsamsung-ipc
 
-            # Fallback automatique sur herolte (/dev/umts_ipc0, /dev/umts_rfs0) quand /proc/cpuinfo n a pas de champ Hardware
             python3 - << "PYEOF"
 import pathlib, sys
 
