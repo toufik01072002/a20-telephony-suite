@@ -45,11 +45,13 @@ static void sync_modem_voice_audio(int active, int speaker) {
     vol.volume = 5;
     ipc_client_send(g_state.fmt_client, 0, IPC_SND_SPKR_VOLUME_CTRL, IPC_TYPE_SET, &vol, sizeof(vol));
 
-    unsigned char mute = active ? IPC_SND_MIC_MUTE_CTRL_UNMUTE : IPC_SND_MIC_MUTE_CTRL_MUTE;
-    ipc_client_send(g_state.fmt_client, 0, IPC_SND_MIC_MUTE_CTRL, IPC_TYPE_SET, &mute, 1);
+    struct ipc_snd_mic_mute_ctrl_data mute = { .mute = active ? 0 : 1 };
+    ipc_client_send(g_state.fmt_client, 0, IPC_SND_MIC_MUTE_CTRL, IPC_TYPE_SET, &mute, sizeof(mute));
 
-    unsigned char path = speaker ? IPC_SND_AUDIO_PATH_HANDSFREE : IPC_SND_AUDIO_PATH_HANDSET;
-    ipc_client_send(g_state.fmt_client, 0, IPC_SND_AUDIO_PATH_CTRL, IPC_TYPE_SET, &path, 1);
+    struct ipc_snd_audio_path_ctrl_data path = {
+        .path = speaker ? IPC_SND_AUDIO_PATH_SPEAKER : IPC_SND_AUDIO_PATH_HANDSET
+    };
+    ipc_client_send(g_state.fmt_client, 0, IPC_SND_AUDIO_PATH_CTRL, IPC_TYPE_SET, &path, sizeof(path));
 
     unsigned char clk = active ? 0x01 : 0x00;
     ipc_client_send(g_state.fmt_client, 0, IPC_SND_CLOCK_CTRL, IPC_TYPE_EXEC, &clk, 1);
@@ -65,9 +67,9 @@ static void handle_rx_message(struct ipc_message *resp) {
                 g_state.signal_bars = ((struct ipc_disp_icon_info_response_data *)resp->data)->rssi;
             break;
 
-        case IPC_NET_CURRENT_PLMN:
-            if (resp->size >= sizeof(struct ipc_net_current_plmn_response_data)) {
-                struct ipc_net_current_plmn_response_data *d = resp->data;
+        case IPC_NET_SERVING_NETWORK:
+            if (resp->size >= sizeof(struct ipc_net_serving_network_data)) {
+                struct ipc_net_serving_network_data *d = resp->data;
                 if (strncmp(d->plmn, "60302", 5) == 0)
                     snprintf(g_state.operator_name, sizeof(g_state.operator_name), "Djezzy");
                 else
@@ -75,9 +77,9 @@ static void handle_rx_message(struct ipc_message *resp) {
             }
             break;
 
-        case IPC_NET_SERVING_NETWORK:
-            if (resp->size >= sizeof(struct ipc_net_serving_network_response_data))
-                g_state.act = ((struct ipc_net_serving_network_response_data *)resp->data)->act;
+        case IPC_NET_REGIST:
+            if (resp->size >= sizeof(struct ipc_net_regist_response_data))
+                g_state.act = ((struct ipc_net_regist_response_data *)resp->data)->act;
             break;
 
         case IPC_CALL_INCOMING:
@@ -87,7 +89,7 @@ static void handle_rx_message(struct ipc_message *resp) {
         case IPC_CALL_STATUS:
             if (resp->size >= sizeof(struct ipc_call_status_data)) {
                 struct ipc_call_status_data *d = resp->data;
-                if (d->status == IPC_CALL_STATUS_ACTIVE || d->status == IPC_CALL_STATUS_CONNECTED) {
+                if (d->status == IPC_CALL_STATUS_CONNECTED) {
                     snprintf(g_state.call_state, sizeof(g_state.call_state), "ACTIVE");
                     start_audio = 1;
                     speaker = g_state.speaker_on;
@@ -104,8 +106,8 @@ static void handle_rx_message(struct ipc_message *resp) {
             break;
 
         case IPC_GPRS_IP_CONFIGURATION:
-            if (resp->size >= sizeof(struct ipc_gprs_ip_configuration_response_data)) {
-                struct ipc_gprs_ip_configuration_response_data *ip = resp->data;
+            if (resp->size >= sizeof(struct ipc_gprs_ip_configuration_data)) {
+                struct ipc_gprs_ip_configuration_data *ip = resp->data;
                 char cmd[256];
                 snprintf(cmd, sizeof(cmd),
                     "ip link set rmnet0 up && ip addr flush dev rmnet0 && "
@@ -165,15 +167,13 @@ static void *rfs_rx_loop(void *arg) {
 static void dial_number(const char *num) {
     struct ipc_call_outgoing_data req;
     memset(&req, 0, sizeof(req));
-    req.type = IPC_CALL_TYPE_VOICE;
-    req.identity = IPC_CALL_IDENTITY_DEFAULT;
-    req.prefix = (num[0] == '+') ? IPC_CALL_PREFIX_INTL : IPC_CALL_PREFIX_NONE;
-    req.length = (unsigned char)strlen(num);
-    strncpy((char *)req.number, num, sizeof(req.number) - 1);
-
-    /* Autorise bascule CSFB 4G<->3G/2G */
-    unsigned char mode = IPC_NET_MODE_SEL_GSM_UMTS_LTE;
-    ipc_client_send(g_state.fmt_client, 0, IPC_NET_MODE_SEL, IPC_TYPE_SET, &mode, 1);
+    if (ipc_call_outgoing_setup(&req, IPC_CALL_TYPE_VOICE,
+                                IPC_CALL_IDENTITY_DEFAULT,
+                                (num[0] == '+') ? IPC_CALL_PREFIX_INTL : IPC_CALL_PREFIX_NONE,
+                                num) < 0) {
+        fprintf(stderr, "Numero invalide ou impossible a encoder\n");
+        return;
+    }
 
     pthread_mutex_lock(&g_state.lock);
     snprintf(g_state.call_state, sizeof(g_state.call_state), "DIALING");
@@ -234,8 +234,8 @@ static void process_cli_cmd(char *cmd) {
     } else if (strncmp(cmd, "MUTE ", 5) == 0) {
         int m = atoi(cmd + 5);
         g_state.muted = m ? 1 : 0;
-        unsigned char val = m ? IPC_SND_MIC_MUTE_CTRL_MUTE : IPC_SND_MIC_MUTE_CTRL_UNMUTE;
-        ipc_client_send(g_state.fmt_client, 0, IPC_SND_MIC_MUTE_CTRL, IPC_TYPE_SET, &val, 1);
+        struct ipc_snd_mic_mute_ctrl_data val = { .mute = m ? 1 : 0 };
+        ipc_client_send(g_state.fmt_client, 0, IPC_SND_MIC_MUTE_CTRL, IPC_TYPE_SET, &val, sizeof(val));
         audio_hal_set_mute(g_state.muted);
     } else if (strncmp(cmd, "SMS ", 4) == 0) {
         char *sp = strchr(cmd + 4, ' ');
@@ -247,8 +247,10 @@ static void process_cli_cmd(char *cmd) {
         toggle_data(atoi(cmd + 5));
     } else if (strncmp(cmd, "AIRPLANE ", 9) == 0) {
         int ap = atoi(cmd + 9);
-        unsigned char m = ap ? IPC_PWR_PHONE_STATE_REQUEST_LPM : IPC_PWR_PHONE_STATE_REQUEST_NORMAL;
-        ipc_client_send(g_state.fmt_client, 0, IPC_PWR_PHONE_STATE, IPC_TYPE_EXEC, &m, 1);
+        struct ipc_pwr_phone_state_request_data m = {
+            .state = ap ? IPC_PWR_PHONE_STATE_REQUEST_LPM : IPC_PWR_PHONE_STATE_REQUEST_NORMAL
+        };
+        ipc_client_send(g_state.fmt_client, 0, IPC_PWR_PHONE_STATE, IPC_TYPE_EXEC, &m, sizeof(m));
         g_state.airplane_mode = ap ? 1 : 0;
     }
     save_state_json();
@@ -276,10 +278,12 @@ int main(void) {
     pthread_create(&fmt_tid, NULL, fmt_rx_loop, NULL);
 
     /* Demande initiale etat reseau et puissance normale */
-    unsigned char normal = IPC_PWR_PHONE_STATE_REQUEST_NORMAL;
-    ipc_client_send(g_state.fmt_client, 0, IPC_PWR_PHONE_STATE, IPC_TYPE_EXEC, &normal, 1);
-    ipc_client_send(g_state.fmt_client, 0, IPC_NET_CURRENT_PLMN, IPC_TYPE_GET, NULL, 0);
+    struct ipc_pwr_phone_state_request_data normal = {
+        .state = IPC_PWR_PHONE_STATE_REQUEST_NORMAL
+    };
+    ipc_client_send(g_state.fmt_client, 0, IPC_PWR_PHONE_STATE, IPC_TYPE_EXEC, &normal, sizeof(normal));
     ipc_client_send(g_state.fmt_client, 0, IPC_NET_SERVING_NETWORK, IPC_TYPE_GET, NULL, 0);
+    ipc_client_send(g_state.fmt_client, 0, IPC_NET_REGIST, IPC_TYPE_GET, NULL, 0);
     save_state_json();
 
     unlink(SOCK_PATH);
