@@ -56,18 +56,18 @@ static void handle_rx_message(struct ipc_message *resp) {
             if (resp->size >= sizeof(struct ipc_disp_icon_info_response_data))
                 g_state.signal_bars = ((struct ipc_disp_icon_info_response_data *)resp->data)->rssi;
             break;
-        case IPC_NET_CURRENT_PLMN:
-            if (resp->size >= sizeof(struct ipc_net_current_plmn_response_data)) {
-                struct ipc_net_current_plmn_response_data *d = resp->data;
+        case IPC_NET_SERVING_NETWORK:
+            if (resp->size >= sizeof(struct ipc_net_serving_network_data)) {
+                struct ipc_net_serving_network_data *d = resp->data;
                 if (strncmp(d->plmn, "60302", 5) == 0)
                     snprintf(g_state.operator_name, sizeof(g_state.operator_name), "Djezzy");
                 else
                     snprintf(g_state.operator_name, sizeof(g_state.operator_name), "%.6s", d->plmn);
             }
             break;
-        case IPC_NET_SERVING_NETWORK:
-            if (resp->size >= sizeof(struct ipc_net_serving_network_response_data))
-                g_state.act = ((struct ipc_net_serving_network_response_data *)resp->data)->act;
+        case IPC_NET_REGIST:
+            if (resp->size >= sizeof(struct ipc_net_regist_response_data))
+                g_state.act = ((struct ipc_net_regist_response_data *)resp->data)->act;
             break;
         case IPC_CALL_INCOMING:
             snprintf(g_state.call_state, sizeof(g_state.call_state), "INCOMING");
@@ -75,7 +75,7 @@ static void handle_rx_message(struct ipc_message *resp) {
         case IPC_CALL_STATUS:
             if (resp->size >= sizeof(struct ipc_call_status_data)) {
                 struct ipc_call_status_data *d = resp->data;
-                if (d->status == IPC_CALL_STATUS_ACTIVE)
+                if (d->status == IPC_CALL_STATUS_CONNECTED)
                     snprintf(g_state.call_state, sizeof(g_state.call_state), "ACTIVE");
                 else if (d->status == IPC_CALL_STATUS_RELEASED)
                     snprintf(g_state.call_state, sizeof(g_state.call_state), "IDLE");
@@ -105,12 +105,12 @@ static void *rx_loop(void *arg) {
 
 static void process_cli_cmd(const char *cmd) {
     if (strncmp(cmd, "AIRPLANE 1", 10) == 0) {
-        unsigned char m = IPC_PWR_PHONE_STATE_REQUEST_LPM;
-        ipc_client_send(g_state.client, 0, IPC_PWR_PHONE_STATE, IPC_TYPE_EXEC, &m, 1);
+        struct ipc_pwr_phone_state_request_data m = { .state = IPC_PWR_PHONE_STATE_REQUEST_LPM };
+        ipc_client_send(g_state.client, 0, IPC_PWR_PHONE_STATE, IPC_TYPE_EXEC, &m, sizeof(m));
         g_state.airplane_mode = 1;
     } else if (strncmp(cmd, "AIRPLANE 0", 10) == 0) {
-        unsigned char m = IPC_PWR_PHONE_STATE_REQUEST_NORMAL;
-        ipc_client_send(g_state.client, 0, IPC_PWR_PHONE_STATE, IPC_TYPE_EXEC, &m, 1);
+        struct ipc_pwr_phone_state_request_data m = { .state = IPC_PWR_PHONE_STATE_REQUEST_NORMAL };
+        ipc_client_send(g_state.client, 0, IPC_PWR_PHONE_STATE, IPC_TYPE_EXEC, &m, sizeof(m));
         g_state.airplane_mode = 0;
     } else if (strncmp(cmd, "DATA 1", 6) == 0) {
         struct ipc_gprs_pdp_context_request_set_data r = { .enable = 1, .cid = 1 };
