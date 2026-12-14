@@ -2,7 +2,7 @@
 import pathlib
 import sys
 
-ipc_dir = pathlib.Path("samsung-ipc")
+ipc_dir = pathlib.Path("libsamsung-ipc/samsung-ipc")
 dev_c = ipc_dir / "ipc_devices.c"
 ipc_c = ipc_dir / "ipc.c"
 
