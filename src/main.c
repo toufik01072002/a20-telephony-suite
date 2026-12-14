@@ -301,6 +301,8 @@ int main(void) {
     ipc_client_send(g_state.fmt_client, 0, IPC_NET_REGIST, IPC_TYPE_GET, NULL, 0);
     if (system("ip -4 addr show rmnet0 2>/dev/null | grep -q 'inet '") == 0)
         g_state.data_enabled = 1;
+    if (system("ip -4 addr show rmnet0 2>/dev/null | grep -q 'inet '") == 0)
+        g_state.data_enabled = 1;
     save_state_json();
 
     unlink(SOCK_PATH);
