@@ -21,6 +21,8 @@ jobs:
 
       - name: Build libsamsung-ipc & daemon inside Alpine aarch64
         run: |
+          sudo mount --bind /dev alpine-root/dev
+          sudo mount -t proc proc alpine-root/proc
           sudo chroot alpine-root /bin/sh -e -c '
             apk add --no-cache               build-base autoconf automake libtool pkgconfig               git openssl-dev linux-headers alsa-lib-dev
 
