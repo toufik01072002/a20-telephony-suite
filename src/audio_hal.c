@@ -1,0 +1,198 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <alsa/asoundlib.h>
+#include <alsa/pcm.h>
+#include "telephony.h"
+
+static char *g_xml_buf = NULL;
+static pthread_t g_pcm_thread;
+static volatile int g_voice_pcm_running = 0;
+
+int audio_hal_init(const char *xml_path) {
+    FILE *f = fopen(xml_path, "rb");
+    if (!f) {
+        perror("[audio_hal] Impossible d'ouvrir mixer_paths.xml");
+        return -1;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    g_xml_buf = malloc(sz + 1);
+    if (!g_xml_buf) {
+        fclose(f);
+        return -1;
+    }
+    fread(g_xml_buf, 1, sz, f);
+    g_xml_buf[sz] = '\0';
+    fclose(f);
+    fprintf(stderr, "[audio_hal] %s charge (%ld octets)\n", xml_path, sz);
+    return 0;
+}
+
+static void alsa_set_ctl(const char *name, const char *val_str) {
+    snd_ctl_t *ctl = NULL;
+    snd_ctl_elem_id_t *id;
+    snd_ctl_elem_info_t *info;
+    snd_ctl_elem_value_t *val;
+
+    if (snd_ctl_open(&ctl, "hw:0", 0) < 0) return;
+
+    snd_ctl_elem_id_alloca(&id);
+    snd_ctl_elem_info_alloca(&info);
+    snd_ctl_elem_value_alloca(&val);
+
+    snd_ctl_elem_id_set_interface(id, SND_CTL_ELEM_IFACE_MIXER);
+    snd_ctl_elem_id_set_name(id, name);
+    snd_ctl_elem_info_set_id(info, id);
+
+    if (snd_ctl_elem_info(ctl, info) < 0) {
+        snd_ctl_close(ctl);
+        return;
+    }
+
+    snd_ctl_elem_value_set_id(val, id);
+    snd_ctl_elem_type_t type = snd_ctl_elem_info_get_type(info);
+    unsigned int count = snd_ctl_elem_info_get_count(info);
+
+    if (type == SND_CTL_ELEM_TYPE_BOOLEAN || type == SND_CTL_ELEM_TYPE_INTEGER) {
+        long v = strtol(val_str, NULL, 10);
+        for (unsigned int i = 0; i < count; i++)
+            snd_ctl_elem_value_set_integer(val, i, v);
+    } else if (type == SND_CTL_ELEM_TYPE_ENUMERATED) {
+        unsigned int items = snd_ctl_elem_info_get_items(info);
+        for (unsigned int item = 0; item < items; item++) {
+            snd_ctl_elem_info_set_item(info, item);
+            if (snd_ctl_elem_info(ctl, info) == 0) {
+                if (strcmp(snd_ctl_elem_info_get_item_name(info), val_str) == 0) {
+                    for (unsigned int i = 0; i < count; i++)
+                        snd_ctl_elem_value_set_enumerated(val, i, item);
+                    break;
+                }
+            }
+        }
+    }
+
+    snd_ctl_elem_write(ctl, val);
+    snd_ctl_close(ctl);
+}
+
+static int extract_attr(const char *tag, const char *attr, char *out, size_t out_sz) {
+    char key[64];
+    snprintf(key, sizeof(key), "%s=\"", attr);
+    const char *p = strstr(tag, key);
+    if (!p) return -1;
+    p += strlen(key);
+    const char *end = strchr(p, '"');
+    if (!end) return -1;
+    size_t len = (size_t)(end - p);
+    if (len >= out_sz) len = out_sz - 1;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return 0;
+}
+
+static void apply_path_recursive(const char *path_name, int depth) {
+    if (!g_xml_buf || depth > 8) return;
+
+    char needle[128];
+    snprintf(needle, sizeof(needle), "<path name=\"%s\">", path_name);
+    const char *start = strstr(g_xml_buf, needle);
+    if (!start) return;
+
+    start += strlen(needle);
+    const char *end = strstr(start, "</path>");
+    if (!end) return;
+
+    const char *cur = start;
+    while (cur < end) {
+        const char *lt = strchr(cur, '<');
+        if (!lt || lt >= end) break;
+        const char *gt = strchr(lt, '>');
+        if (!gt || gt >= end) break;
+
+        size_t tag_len = (size_t)(gt - lt + 1);
+        if (tag_len < 512) {
+            char tag[512];
+            memcpy(tag, lt, tag_len);
+            tag[tag_len] = '\0';
+
+            if (strncmp(tag, "<path ", 6) == 0) {
+                char sub_name[128];
+                if (extract_attr(tag, "name", sub_name, sizeof(sub_name)) == 0)
+                    apply_path_recursive(sub_name, depth + 1);
+            } else if (strncmp(tag, "<ctl ", 5) == 0) {
+                char ctl_name[128], ctl_val[128];
+                if (extract_attr(tag, "name", ctl_name, sizeof(ctl_name)) == 0 &&
+                    extract_attr(tag, "value", ctl_val, sizeof(ctl_val)) == 0) {
+                    alsa_set_ctl(ctl_name, ctl_val);
+                }
+            }
+        }
+        cur = gt + 1;
+    }
+}
+
+void audio_hal_apply_path(const char *path_name) {
+    fprintf(stderr, "[audio_hal] Application chemin Android: %s\n", path_name);
+    apply_path_recursive(path_name, 0);
+}
+
+/* Maintient les interfaces PCM vocales Calliope (samsung-abox) actives pendant l'appel */
+static void *voice_pcm_keepalive(void *arg) {
+    (void)arg;
+    snd_pcm_t *pcm_play = NULL;
+    snd_pcm_t *pcm_cap = NULL;
+
+    snd_pcm_open(&pcm_play, "hw:0,4", SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK);
+    snd_pcm_open(&pcm_cap, "hw:0,10", SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK);
+
+    if (pcm_play) {
+        snd_pcm_set_params(pcm_play, SND_PCM_FORMAT_S16_LE,
+                           SND_PCM_ACCESS_RW_INTERLEAVED, 2, 16000, 1, 50000);
+        snd_pcm_prepare(pcm_play);
+    }
+    if (pcm_cap) {
+        snd_pcm_set_params(pcm_cap, SND_PCM_FORMAT_S16_LE,
+                           SND_PCM_ACCESS_RW_INTERLEAVED, 2, 16000, 1, 50000);
+        snd_pcm_prepare(pcm_cap);
+        snd_pcm_start(pcm_cap);
+    }
+
+    while (g_voice_pcm_running) {
+        usleep(100000);
+    }
+
+    if (pcm_cap) snd_pcm_close(pcm_cap);
+    if (pcm_play) snd_pcm_close(pcm_play);
+    return NULL;
+}
+
+void audio_hal_set_voice_call(int active, int speaker) {
+    if (active) {
+        if (speaker) {
+            audio_hal_apply_path("incall_nb-speaker");
+            audio_hal_apply_path("communication-speaker-mic");
+        } else {
+            audio_hal_apply_path("incall_nb-handset");
+            audio_hal_apply_path("communication-handset-mic");
+        }
+        if (!g_voice_pcm_running) {
+            g_voice_pcm_running = 1;
+            pthread_create(&g_pcm_thread, NULL, voice_pcm_keepalive, NULL);
+        }
+    } else {
+        if (g_voice_pcm_running) {
+            g_voice_pcm_running = 0;
+            pthread_join(g_pcm_thread, NULL);
+        }
+        alsa_set_ctl("ABOX Sound Type", "MEDIA");
+        audio_hal_apply_path("speaker");
+    }
+}
+
+void audio_hal_set_mute(int mute) {
+    alsa_set_ctl("MIC1 MIC1 On", mute ? "0" : "1");
+    alsa_set_ctl("MIC2 MIC2 On", mute ? "0" : "1");
+}
