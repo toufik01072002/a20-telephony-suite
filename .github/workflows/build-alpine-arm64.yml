@@ -24,7 +24,9 @@ jobs:
           sudo mount --bind /dev alpine-root/dev
           sudo mount -t proc proc alpine-root/proc
           sudo chroot alpine-root /bin/sh -e -c '
-            apk add --no-cache               build-base autoconf automake libtool pkgconfig               git openssl-dev linux-headers alsa-lib-dev
+            apk add --no-cache \
+              build-base autoconf automake libtool pkgconfig \
+              git openssl-dev linux-headers alsa-lib-dev curl-dev python3
 
             cd /work
             git clone "https://git.replicant.us/replicant/hardware_replicant_libsamsung-ipc.git" libsamsung-ipc
@@ -36,9 +38,10 @@ jobs:
             make DESTDIR=/work/dist install
 
             cd /work
-            gcc -O2 -Wall src/main.c -o dist/usr/bin/a20-telephony-daemon               $(pkg-config --cflags --libs libsamsung-ipc alsa) -lpthread
+            mkdir -p dist/usr/bin dist/usr/local/bin dist/etc/telephony
+            gcc -O2 -Wall src/main.c -o dist/usr/bin/a20-telephony-daemon \
+              $(pkg-config --cflags --libs libsamsung-ipc alsa) -lpthread
 
-            mkdir -p dist/usr/local/bin dist/etc/telephony
             cp ui/telephony_app.py dist/usr/local/bin/telephony-ui
             chmod +x dist/usr/local/bin/telephony-ui
             cp android_refs/*.xml dist/etc/telephony/
