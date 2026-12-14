@@ -27,7 +27,7 @@ jobs:
             apk add --no-cache               build-base autoconf automake libtool pkgconfig               git openssl-dev linux-headers alsa-lib-dev
 
             cd /work
-            git clone "https://git.replicant.us/replicant/libsamsung-ipc.git" libsamsung-ipc
+            git clone "https://git.replicant.us/replicant/hardware_replicant_libsamsung-ipc.git" libsamsung-ipc
             cd libsamsung-ipc
             ./autogen.sh
             ./configure --prefix=/usr --enable-static --enable-shared
