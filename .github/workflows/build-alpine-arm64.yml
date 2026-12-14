@@ -22,6 +22,7 @@ jobs:
           test -f src/audio_hal.c
           test -f src/sms_pdu.c
           test -f ui/telephony_app.py
+          test -f scripts/add_a205w_device.py
           test -d android_refs
           test -n "$(find android_refs -maxdepth 1 -name '*.xml' -print -quit)"
 
@@ -35,7 +36,7 @@ jobs:
             -o alpine-minirootfs.tar.gz
           sudo tar -xzf alpine-minirootfs.tar.gz -C alpine-root
           sudo cp /etc/resolv.conf alpine-root/etc/resolv.conf
-          sudo cp -R src ui android_refs alpine-root/work/
+          sudo cp -R src ui android_refs scripts alpine-root/work/
 
       - name: Build libsamsung-ipc and telephony daemon
         shell: bash
@@ -62,9 +63,10 @@ jobs:
             git clone --depth 1 \
               https://git.replicant.us/replicant/hardware_replicant_libsamsung-ipc.git \
               libsamsung-ipc
-            cd /work/libsamsung-ipc
-
+            cd /work
             python3 /work/scripts/add_a205w_device.py
+
+            cd /work/libsamsung-ipc
             ./autogen.sh
             ./configure --prefix=/usr --enable-static --enable-shared
             make -j$(nproc)
