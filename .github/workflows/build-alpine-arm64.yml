@@ -15,7 +15,7 @@ jobs:
       - name: Setup Alpine Linux aarch64 rootfs
         run: |
           mkdir -p alpine-root/work
-          curl -fsSL "https://alpinelinux.org" | sudo tar -xz -C alpine-root
+          curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.2-aarch64.tar.gz" | sudo tar -xz -C alpine-root
           sudo cp /etc/resolv.conf alpine-root/etc/resolv.conf
           sudo cp -r src ui android_refs alpine-root/work/
 
@@ -29,7 +29,7 @@ jobs:
               git python3 openssl-dev linux-headers alsa-lib-dev
 
             cd /work
-            git clone --depth 1 "https://replicant.us" libsamsung-ipc
+            git clone --depth 1 "https://git.replicant.us/replicant/hardware_replicant_libsamsung-ipc.git" libsamsung-ipc
             cd libsamsung-ipc
 
             python3 - << "PYEOF"
