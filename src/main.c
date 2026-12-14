@@ -139,12 +139,14 @@ static void *fmt_rx_loop(void *arg) {
     (void)arg;
     struct ipc_message resp;
     while (1) {
+        if (ipc_client_poll(g_state.fmt_client, NULL, NULL) < 0) {
+            usleep(50000);
+            continue;
+        }
         memset(&resp, 0, sizeof(resp));
         if (ipc_client_recv(g_state.fmt_client, &resp) == 0) {
             handle_rx_message(&resp);
             if (resp.data) free(resp.data);
-        } else {
-            usleep(30000);
         }
     }
     return NULL;
@@ -154,11 +156,13 @@ static void *rfs_rx_loop(void *arg) {
     (void)arg;
     struct ipc_message resp;
     while (1) {
+        if (ipc_client_poll(g_state.rfs_client, NULL, NULL) < 0) {
+            usleep(100000);
+            continue;
+        }
         memset(&resp, 0, sizeof(resp));
         if (ipc_client_recv(g_state.rfs_client, &resp) == 0) {
             if (resp.data) free(resp.data);
-        } else {
-            usleep(100000);
         }
     }
     return NULL;
@@ -295,6 +299,8 @@ int main(void) {
     ipc_client_send(g_state.fmt_client, 0, IPC_PWR_PHONE_STATE, IPC_TYPE_EXEC, &normal, sizeof(normal));
     ipc_client_send(g_state.fmt_client, 0, IPC_NET_SERVING_NETWORK, IPC_TYPE_GET, NULL, 0);
     ipc_client_send(g_state.fmt_client, 0, IPC_NET_REGIST, IPC_TYPE_GET, NULL, 0);
+    if (system("ip -4 addr show rmnet0 2>/dev/null | grep -q 'inet '") == 0)
+        g_state.data_enabled = 1;
     save_state_json();
 
     unlink(SOCK_PATH);

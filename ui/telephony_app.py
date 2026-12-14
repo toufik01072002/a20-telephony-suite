@@ -239,7 +239,7 @@ class TelephonyApp(tk.Tk):
                 pass
 
         op = self.state_data.get("operator", "Djezzy")
-        act_map = {1: "2G", 2: "EDGE", 3: "3G", 4: "H+", 7: "4G LTE"}
+        act_map = {1: "2G", 2: "EDGE", 3: "3G", 4: "H+", 7: "4G LTE", 33: "4G LTE"}
         net_txt = act_map.get(self.state_data.get("act", 0), "")
         self.lbl_op.configure(text=f"{op} {net_txt}".strip())
         self.lbl_sig.configure(text=f"Signal: {self.state_data.get('signal', 0)}/5")
