@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import pathlib
+import re
 import sys
 
 ipc_root = pathlib.Path("/work/libsamsung-ipc/samsung-ipc")
@@ -22,7 +23,6 @@ if not ipc_c.is_file():
 
 txt = dev_c.read_text()
 
-# Reprend provisoirement les opérations herolte; compatibilité matérielle A205W non démontrée.
 if '"a205w"' not in txt:
     anchor = '.name = "herolte",'
     pos = txt.find(anchor)
@@ -45,20 +45,19 @@ if '"a205w"' not in txt:
     dev_c.write_text(txt)
     print(f"[OK] Descripteur a205w ajouté dans {dev_c}")
 
-# Fallback de détection si /proc/cpuinfo ne fournit pas le nom attendu.
 ipc_txt = ipc_c.read_text()
-detect_fail = "if (device < 0) {"
-fallback = """if (device < 0) {
-\t\tfor (unsigned int i = 0; i < ipc_devices_count; i++) {
-\t\t\tif (strcmp(ipc_devices[i].name, "a205w") == 0) {
-\t\t\t\tdevice = i;
-\t\t\t\tbreak;
-\t\t\t}
-\t\t}
-\t}
-\tif (device < 0) {"""
+m = re.search(r"int\s+ipc_device_detect\s*\([^)]*\)\s*\{", ipc_txt)
+if not m:
+    print("ERREUR: ipc_device_detect introuvable dans ipc.c")
+    sys.exit(1)
 
-if "a205w" not in ipc_txt and detect_fail in ipc_txt:
-    ipc_txt = ipc_txt.replace(detect_fail, fallback, 1)
+inject = """
+\tfor (unsigned int i = 0; i < ipc_devices_count; i++) {
+\t\tif (strcmp(ipc_devices[i].name, "a205w") == 0)
+\t\t\treturn (int)i;
+\t}
+"""
+if "a205w" not in ipc_txt:
+    ipc_txt = ipc_txt[:m.end()] + inject + ipc_txt[m.end():]
     ipc_c.write_text(ipc_txt)
-    print("[OK] Fallback detection a205w activé dans ipc.c")
+    print("[OK] ipc_device_detect retourne directement a205w")
