@@ -8,40 +8,41 @@ on:
 jobs:
   build-alpine-aarch64:
     runs-on: ubuntu-24.04-arm
-    container:
-      image: alpine:latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Alpine build dependencies
+      - name: Setup Alpine Linux aarch64 rootfs
         run: |
-          apk add --no-cache \
-            build-base autoconf automake libtool pkgconfig \
-            git openssl-dev linux-headers alsa-lib-dev
+          mkdir -p alpine-root/work
+          curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.2-aarch64.tar.gz" | sudo tar -xz -C alpine-root
+          sudo cp /etc/resolv.conf alpine-root/etc/resolv.conf
+          sudo cp -r src ui android_refs alpine-root/work/
 
-      - name: Clone and build libsamsung-ipc
+      - name: Build libsamsung-ipc & daemon inside Alpine aarch64
         run: |
-          git clone https://git.replicant.us/replicant/libsamsung-ipc.git libsamsung-ipc
-          cd libsamsung-ipc
-          ./autogen.sh
-          ./configure --prefix=/usr --enable-static --enable-shared
-          make -j$(nproc)
-          make install
-          make DESTDIR=${{ github.workspace }}/dist install
+          sudo chroot alpine-root /bin/sh -e -c '
+            apk add --no-cache               build-base autoconf automake libtool pkgconfig               git openssl-dev linux-headers alsa-lib-dev
 
-      - name: Build a20-telephony-daemon
-        run: |
-          gcc -O2 -Wall src/main.c -o dist/usr/bin/a20-telephony-daemon \
-            $(pkg-config --cflags --libs libsamsung-ipc alsa) -lpthread
+            cd /work
+            git clone "https://git.replicant.us/replicant/libsamsung-ipc.git" libsamsung-ipc
+            cd libsamsung-ipc
+            ./autogen.sh
+            ./configure --prefix=/usr --enable-static --enable-shared
+            make -j$(nproc)
+            make install
+            make DESTDIR=/work/dist install
 
-      - name: Package release archive
-        run: |
-          mkdir -p dist/usr/local/bin dist/etc/telephony
-          cp ui/telephony_app.py dist/usr/local/bin/telephony-ui
-          chmod +x dist/usr/local/bin/telephony-ui
-          cp android_refs/*.xml dist/etc/telephony/
-          tar -czf a20-telephony-suite-alpine-aarch64.tar.gz -C dist .
+            cd /work
+            gcc -O2 -Wall src/main.c -o dist/usr/bin/a20-telephony-daemon               $(pkg-config --cflags --libs libsamsung-ipc alsa) -lpthread
+
+            mkdir -p dist/usr/local/bin dist/etc/telephony
+            cp ui/telephony_app.py dist/usr/local/bin/telephony-ui
+            chmod +x dist/usr/local/bin/telephony-ui
+            cp android_refs/*.xml dist/etc/telephony/
+            tar -czf /work/a20-telephony-suite-alpine-aarch64.tar.gz -C dist .
+          '
+          cp alpine-root/work/a20-telephony-suite-alpine-aarch64.tar.gz .
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
