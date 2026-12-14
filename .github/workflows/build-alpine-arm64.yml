@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-alpine-aarch64:
     runs-on: ubuntu-24.04-arm
@@ -12,72 +15,80 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Alpine Linux aarch64 rootfs
+      - name: Validate project sources
+        shell: bash
         run: |
-          mkdir -p alpine-root/work
-          curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.2-aarch64.tar.gz" | sudo tar -xz -C alpine-root
-          sudo cp /etc/resolv.conf alpine-root/etc/resolv.conf
-          sudo cp -r src ui android_refs alpine-root/work/
+          test -f src/main.c
+          test -f src/audio_hal.c
+          test -f src/sms_pdu.c
+          test -f ui/telephony_app.py
+          test -d android_refs
+          test -n "$(find android_refs -maxdepth 1 -name '*.xml' -print -quit)"
 
-      - name: Build libsamsung-ipc & daemon inside Alpine aarch64
+      - name: Setup Alpine Linux aarch64 rootfs
+        shell: bash
         run: |
+          set -euo pipefail
+          mkdir -p alpine-root/work
+          curl -fL --retry 3 --retry-delay 2 \
+            "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.2-aarch64.tar.gz" \
+            -o alpine-minirootfs.tar.gz
+          sudo tar -xzf alpine-minirootfs.tar.gz -C alpine-root
+          sudo cp /etc/resolv.conf alpine-root/etc/resolv.conf
+          sudo cp -R src ui android_refs alpine-root/work/
+
+      - name: Build libsamsung-ipc and telephony daemon
+        shell: bash
+        run: |
+          set -euo pipefail
           sudo mount --bind /dev alpine-root/dev
           sudo mount -t proc proc alpine-root/proc
+          cleanup() {
+            sudo umount alpine-root/proc || true
+            sudo umount alpine-root/dev || true
+          }
+          trap cleanup EXIT
+
           sudo chroot alpine-root /bin/sh -e -c '
             apk add --no-cache \
-              build-base autoconf automake libtool pkgconfig \
-              git python3 openssl-dev linux-headers alsa-lib-dev
+              build-base autoconf automake libtool pkgconf \
+              git ca-certificates python3 openssl-dev curl-dev \
+              linux-headers alsa-lib-dev
+
+            mkdir -p /work/dist/usr/bin /work/dist/usr/lib \
+              /work/dist/usr/local/bin /work/dist/etc/telephony
 
             cd /work
-            git clone --depth 1 "https://git.replicant.us/replicant/hardware_replicant_libsamsung-ipc.git" libsamsung-ipc
-            cd libsamsung-ipc
-
-            python3 - << "PYEOF"
-import pathlib, sys
-
-ipc_c = pathlib.Path("samsung-ipc/ipc.c")
-txt = ipc_c.read_text()
-
-old = "if (device < 0) {"
-new = """if (device < 0) {
-\t\tfor (unsigned int i = 0; i < ipc_devices_count; i++) {
-\t\t\tif (strcmp(ipc_devices[i].name, "herolte") == 0) {
-\t\t\t\tdevice = i;
-\t\t\t\tbreak;
-\t\t\t}
-\t\t}
-\t}
-\tif (device < 0) {"""
-
-if old not in txt:
-    print("ERREUR: motif introuvable dans samsung-ipc/ipc.c")
-    sys.exit(1)
-
-txt = txt.replace(old, new, 1)
-ipc_c.write_text(txt)
-print("[PATCH OK] Fallback natif herolte (/dev/umts_ipc0) active dans ipc.c")
-PYEOF
+            git clone --depth 1 \
+              https://git.replicant.us/replicant/hardware_replicant_libsamsung-ipc.git \
+              libsamsung-ipc
+            cd /work/libsamsung-ipc
 
             ./autogen.sh
             ./configure --prefix=/usr --enable-static --enable-shared
             make -j$(nproc)
-            make install
             make DESTDIR=/work/dist install
 
             cd /work
-            gcc -O2 -Wall src/*.c -o dist/usr/bin/a20-telephony-daemon \
-              $(pkg-config --cflags --libs libsamsung-ipc alsa) -lpthread
+            export PKG_CONFIG_PATH=/usr/lib/pkgconfig:/usr/local/lib/pkgconfig
+            pkg-config --exists samsung-ipc alsa
+            gcc -O2 -Wall -Wextra -Isrc \
+              src/main.c src/audio_hal.c src/sms_pdu.c \
+              -o /work/dist/usr/bin/a20-telephony-daemon \
+              $(pkg-config --cflags --libs samsung-ipc alsa) -lpthread
 
-            mkdir -p dist/usr/local/bin dist/etc/telephony
-            cp ui/telephony_app.py dist/usr/local/bin/telephony-ui
-            chmod +x dist/usr/local/bin/telephony-ui
-            cp android_refs/*.xml dist/etc/telephony/
-            tar -czf /work/a20-telephony-suite-alpine-aarch64.tar.gz -C dist .
+            install -m 0755 ui/telephony_app.py \
+              /work/dist/usr/local/bin/telephony-ui
+            cp android_refs/*.xml /work/dist/etc/telephony/
+            tar -czf /work/a20-telephony-suite-alpine-aarch64.tar.gz \
+              -C /work/dist .
           '
-          cp alpine-root/work/a20-telephony-suite-alpine-aarch64.tar.gz .
 
-      - name: Upload artifact
+          cp alpine-root/a20-telephony-suite-alpine-aarch64.tar.gz .
+
+      - name: Upload Alpine ARM64 artifact
         uses: actions/upload-artifact@v4
         with:
           name: a20-telephony-suite-alpine-aarch64
           path: a20-telephony-suite-alpine-aarch64.tar.gz
+          if-no-files-found: error
