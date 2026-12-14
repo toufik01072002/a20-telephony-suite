@@ -45,7 +45,7 @@ jobs:
             echo "===== LIBSAMSUNG-IPC REVISION ====="
             git -C /work/libsamsung-ipc rev-parse HEAD
             echo "===== EXACT API DEFINITIONS ====="
-            grep -nE -B3 -A10 'MIC_MUTE|AUDIO_PATH|NET_SERVING|NET_REGIST|CURRENT_PLMN|CALL_STATUS|call_outgoing|GPRS_IP|IP_CONFIGURATION|MODE_SEL|PHONE_STATE' \
+            grep -nE -B3 -A10 "MIC_MUTE|AUDIO_PATH|NET_SERVING|NET_REGIST|CURRENT_PLMN|CALL_STATUS|call_outgoing|GPRS_IP|IP_CONFIGURATION|MODE_SEL|PHONE_STATE" \
               /usr/include/samsung-ipc/{snd,net,call,gprs,pwr}.h || true
             echo "===== END API DEFINITIONS ====="
 
