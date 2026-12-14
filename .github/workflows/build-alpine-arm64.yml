@@ -60,9 +60,20 @@ jobs:
               /work/dist/usr/local/bin /work/dist/etc/telephony
 
             cd /work
-            git clone --depth 1 \
-              https://git.replicant.us/replicant/hardware_replicant_libsamsung-ipc.git \
-              libsamsung-ipc
+            REPLICANT_URL="https://git.replicant.us/replicant/hardware_replicant_libsamsung-ipc.git"
+            cloned=0
+            for attempt in 1 2 3 4 5; do
+              echo "Clonage libsamsung-ipc: tentative $attempt/5"
+              rm -rf /work/libsamsung-ipc
+              if git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 \
+                clone --depth 1 "$REPLICANT_URL" /work/libsamsung-ipc; then
+                cloned=1
+                break
+              fi
+              echo "Échec du clonage (DNS/réseau possible). Nouvelle tentative..."
+              sleep $((attempt * 5))
+            done
+            test "$cloned" -eq 1
             cd /work
             python3 /work/scripts/add_a205w_device.py
 
