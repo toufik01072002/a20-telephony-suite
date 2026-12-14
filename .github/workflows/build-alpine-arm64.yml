@@ -15,7 +15,7 @@ jobs:
       - name: Setup Alpine Linux aarch64 rootfs
         run: |
           mkdir -p alpine-root/work
-          curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.2-aarch64.tar.gz" | sudo tar -xz -C alpine-root
+          curl -fsSL "https://alpinelinux.org" | sudo tar -xz -C alpine-root
           sudo cp /etc/resolv.conf alpine-root/etc/resolv.conf
           sudo cp -r src ui android_refs alpine-root/work/
 
@@ -26,11 +26,39 @@ jobs:
           sudo chroot alpine-root /bin/sh -e -c '
             apk add --no-cache \
               build-base autoconf automake libtool pkgconfig \
-              git openssl-dev linux-headers alsa-lib-dev curl-dev python3
+              git python3 openssl-dev linux-headers alsa-lib-dev
 
             cd /work
-            git clone "https://git.replicant.us/replicant/hardware_replicant_libsamsung-ipc.git" libsamsung-ipc
+            git clone --depth 1 "https://replicant.us" libsamsung-ipc
             cd libsamsung-ipc
+
+            # Fallback automatique sur herolte (/dev/umts_ipc0, /dev/umts_rfs0) quand /proc/cpuinfo n a pas de champ Hardware
+            python3 - << "PYEOF"
+import pathlib, sys
+
+ipc_c = pathlib.Path("samsung-ipc/ipc.c")
+txt = ipc_c.read_text()
+
+old = "if (device < 0) {"
+new = """if (device < 0) {
+\t\tfor (unsigned int i = 0; i < ipc_devices_count; i++) {
+\t\t\tif (strcmp(ipc_devices[i].name, "herolte") == 0) {
+\t\t\t\tdevice = i;
+\t\t\t\tbreak;
+\t\t\t}
+\t\t}
+\t}
+\tif (device < 0) {"""
+
+if old not in txt:
+    print("ERREUR: motif introuvable dans samsung-ipc/ipc.c")
+    sys.exit(1)
+
+txt = txt.replace(old, new, 1)
+ipc_c.write_text(txt)
+print("[PATCH OK] Fallback natif herolte (/dev/umts_ipc0) active dans ipc.c")
+PYEOF
+
             ./autogen.sh
             ./configure --prefix=/usr --enable-static --enable-shared
             make -j$(nproc)
@@ -38,24 +66,10 @@ jobs:
             make DESTDIR=/work/dist install
 
             cd /work
-            mkdir -p dist/usr/bin dist/usr/local/bin dist/etc/telephony
-            export PKG_CONFIG_PATH=/usr/lib/pkgconfig:/usr/local/lib/pkgconfig
-            pkg-config --exists samsung-ipc alsa
+            gcc -O2 -Wall src/*.c -o dist/usr/bin/a20-telephony-daemon \
+              $(pkg-config --cflags --libs libsamsung-ipc alsa) -lpthread
 
-            echo "===== LIBSAMSUNG-IPC REVISION ====="
-            git -C /work/libsamsung-ipc rev-parse HEAD
-            echo "===== EXACT API DEFINITIONS ====="
-            for h in snd net call gprs pwr; do
-              echo "----- $h.h -----"
-              sed -n "1,240p" "/usr/include/samsung-ipc/$h.h"
-            done
-            echo "===== END API DEFINITIONS ====="
-
-            gcc -O2 -Wall -Isrc \
-              src/main.c src/audio_hal.c src/sms_pdu.c \
-              -o dist/usr/bin/a20-telephony-daemon \
-              $(pkg-config --cflags --libs samsung-ipc alsa) -lpthread
-
+            mkdir -p dist/usr/local/bin dist/etc/telephony
             cp ui/telephony_app.py dist/usr/local/bin/telephony-ui
             chmod +x dist/usr/local/bin/telephony-ui
             cp android_refs/*.xml dist/etc/telephony/
