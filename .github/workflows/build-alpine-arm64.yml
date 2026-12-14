@@ -67,10 +67,12 @@ jobs:
             ./autogen.sh
             ./configure --prefix=/usr --enable-static --enable-shared
             make -j$(nproc)
+            make install
             make DESTDIR=/work/dist install
 
             cd /work
             export PKG_CONFIG_PATH=/usr/lib/pkgconfig:/usr/local/lib/pkgconfig
+            export LD_LIBRARY_PATH=/usr/lib
             pkg-config --exists samsung-ipc alsa
             gcc -O2 -Wall -Wextra -Isrc \
               src/main.c src/audio_hal.c src/sms_pdu.c \
