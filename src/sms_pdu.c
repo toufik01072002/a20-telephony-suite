@@ -79,40 +79,46 @@ static void unpack_gsm7(const unsigned char *in, int septet_len, char *out) {
 }
 
 int sms_send_text(struct ipc_client *client, const char *number, const char *text) {
-    unsigned char buf[256];
-    memset(buf, 0, sizeof(buf));
+    const unsigned char djezzy_smsc[] = { 0x91, 0x12, 0x73, 0x07, 0x00, 0x00, 0x05 };
 
-    struct ipc_sms_send_msg_request_header *hdr = (void *)buf;
-    hdr->type = IPC_SMS_TYPE_OUTGOING;
-    hdr->msg_type = IPC_SMS_MSG_TYPE_SINGLE;
+    unsigned char tpdu[200];
+    memset(tpdu, 0, sizeof(tpdu));
+    int tpos = 0;
 
-    int pos = sizeof(*hdr);
-    /* SMSC Djezzy Algerie (+213770000050) */
-    const unsigned char djezzy_smsc[] = { 0x07, 0x91, 0x12, 0x73, 0x07, 0x00, 0x50, 0xF0 };
-    memcpy(&buf[pos], djezzy_smsc, sizeof(djezzy_smsc));
-    pos += sizeof(djezzy_smsc);
-    buf[pos++] = 0x11; /* SMS-SUBMIT + VP relative */
-    buf[pos++] = 0x00; /* TP-MR */
+    tpdu[tpos++] = 0x11;
+    tpdu[tpos++] = 0x00;
 
     int num_digits = 0;
-    int num_bytes = encode_semi_octets(number, &buf[pos + 2], &num_digits);
-    buf[pos++] = (unsigned char)num_digits;
-    buf[pos++] = (number[0] == '+') ? 0x91 : 0x81;
-    pos += num_bytes;
+    int num_bytes = encode_semi_octets(number, &tpdu[tpos + 2], &num_digits);
+    tpdu[tpos++] = (unsigned char)num_digits;
+    tpdu[tpos++] = (number[0] == '+') ? 0x91 : 0x81;
+    tpos += num_bytes;
 
-    buf[pos++] = 0x00; /* TP-PID */
-    buf[pos++] = 0x00; /* TP-DCS: GSM 7-bit */
-    buf[pos++] = 0xAA; /* TP-VP: 4 jours */
+    tpdu[tpos++] = 0x00;
+    tpdu[tpos++] = 0x00;
+    tpdu[tpos++] = 0xAA;
 
     int septets = 0;
-    int packed_len = pack_gsm7(text, &buf[pos + 1], &septets);
-    buf[pos++] = (unsigned char)septets;
-    pos += packed_len;
+    int packed_len = pack_gsm7(text, &tpdu[tpos + 1], &septets);
+    tpdu[tpos++] = (unsigned char)septets;
+    tpos += packed_len;
 
-    hdr->length = (unsigned short)(pos - sizeof(*hdr));
+    struct ipc_sms_send_msg_request_header hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.type = IPC_SMS_TYPE_POINT_TO_POINT;
+    hdr.msg_type = IPC_SMS_MSG_TYPE_SINGLE;
+
+    size_t frame_sz = ipc_sms_send_msg_size_setup(&hdr, djezzy_smsc, sizeof(djezzy_smsc), tpdu, (size_t)tpos);
+    void *frame = ipc_sms_send_msg_setup(&hdr, djezzy_smsc, sizeof(djezzy_smsc), tpdu, (size_t)tpos);
+    if (!frame || frame_sz == 0) {
+        fprintf(stderr, "[sms_pdu] Echec construction trame IPC_SMS_SEND_MSG\n");
+        return -1;
+    }
+
     append_sms_json("OUT", number, text);
-
-    return ipc_client_send(client, 0, IPC_SMS_SEND_MSG, IPC_TYPE_SET, buf, pos);
+    int rc = ipc_client_send(client, 0, IPC_SMS_SEND_MSG, IPC_TYPE_EXEC, frame, frame_sz);
+    free(frame);
+    return rc;
 }
 
 void sms_handle_incoming(struct ipc_client *client, const void *data, size_t size) {
@@ -127,7 +133,7 @@ void sms_handle_incoming(struct ipc_client *client, const void *data, size_t siz
     pos += smsc_len;
     if (pos + 2 >= pdu_len) return;
 
-    pos++; /* First octet SMS-DELIVER */
+    pos++;
     unsigned char oa_digits = pdu[pos++];
     unsigned char oa_type = pdu[pos++];
     int oa_bytes = (oa_digits + 1) / 2;
@@ -144,15 +150,14 @@ void sms_handle_incoming(struct ipc_client *client, const void *data, size_t siz
     }
     pos += oa_bytes;
 
-    pos++; /* TP-PID */
+    pos++;
     unsigned char dcs = pdu[pos++];
-    pos += 7; /* TP-SCTS (7 octets) */
+    pos += 7;
     if (pos >= pdu_len) return;
 
     unsigned char udl = pdu[pos++];
     char msg_text[256] = {0};
     if (dcs == 0x08) {
-        /* UCS-2 basique ASCII */
         int chars = udl / 2;
         if (chars > 250) chars = 250;
         for (int i = 0; i < chars && (pos + i * 2 + 1) < pdu_len; i++) {
@@ -165,7 +170,6 @@ void sms_handle_incoming(struct ipc_client *client, const void *data, size_t siz
 
     append_sms_json("IN", sender, msg_text);
 
-    /* Acquittement réseau (DELIVER REPORT) */
     struct ipc_sms_deliver_report_request_data rep;
     memset(&rep, 0, sizeof(rep));
     rep.type = IPC_SMS_TYPE_STATUS_REPORT;

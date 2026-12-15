@@ -2,11 +2,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <signal.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "telephony.h"
+
+static volatile sig_atomic_t g_running = 1;
+static int g_srv_fd = -1;
 
 struct telephony_state g_state = {
     .lock = PTHREAD_MUTEX_INITIALIZER,
@@ -14,6 +18,15 @@ struct telephony_state g_state = {
     .call_state = "IDLE",
     .remote_number = ""
 };
+
+static void on_signal(int sig) {
+    (void)sig;
+    g_running = 0;
+    if (g_srv_fd >= 0) {
+        close(g_srv_fd);
+        g_srv_fd = -1;
+    }
+}
 
 void save_state_json(void) {
     pthread_mutex_lock(&g_state.lock);
@@ -131,8 +144,6 @@ static void handle_rx_message(struct ipc_message *resp) {
     } else if (stop_audio) {
         audio_hal_set_voice_call(0, 0);
         sync_modem_voice_audio(0, 0);
-        unsigned char mode_auto = IPC_NET_MODE_SEL_GSM_UMTS;
-        ipc_client_send(g_state.fmt_client, 0, IPC_NET_MODE_SEL, IPC_TYPE_SET, &mode_auto, 1);
     }
     save_state_json();
 }
@@ -140,7 +151,7 @@ static void handle_rx_message(struct ipc_message *resp) {
 static void *fmt_rx_loop(void *arg) {
     (void)arg;
     struct ipc_message resp;
-    while (1) {
+    while (g_running) {
         if (ipc_client_poll(g_state.fmt_client, NULL, NULL) < 0) {
             usleep(50000);
             continue;
@@ -157,7 +168,7 @@ static void *fmt_rx_loop(void *arg) {
 static void *rfs_rx_loop(void *arg) {
     (void)arg;
     struct ipc_message resp;
-    while (1) {
+    while (g_running) {
         if (ipc_client_poll(g_state.rfs_client, NULL, NULL) < 0) {
             usleep(100000);
             continue;
@@ -255,7 +266,8 @@ static void process_cli_cmd(char *cmd) {
         unsigned char m = IPC_NET_MODE_SEL_GSM_UMTS;
         ipc_client_send(g_state.fmt_client, 0, IPC_NET_MODE_SEL, IPC_TYPE_SET, &m, 1);
     } else if (strncmp(cmd, "NETMODE 4G", 10) == 0) {
-        fprintf(stderr, "NETMODE 4G non pris en charge par l'API libsamsung-ipc actuelle; aucune commande modem envoyee\\n");
+        unsigned char m = IPC_NET_MODE_SEL_GSM_UMTS_LTE;
+        ipc_client_send(g_state.fmt_client, 0, IPC_NET_MODE_SEL, IPC_TYPE_SET, &m, 1);
     } else if (strncmp(cmd, "AIRPLANE ", 9) == 0) {
         int ap = atoi(cmd + 9);
         struct ipc_pwr_phone_state_request_data m = {
@@ -268,6 +280,12 @@ static void process_cli_cmd(char *cmd) {
 }
 
 int main(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
     mkdir("/run", 0755);
     audio_hal_init(MIXER_XML_PATH);
 
@@ -277,12 +295,8 @@ int main(void) {
         return 1;
     }
     ipc_client_log_callback_register(g_state.fmt_client, log_cb, NULL);
-    if (ipc_client_data_create(g_state.fmt_client) < 0) {
-        fprintf(stderr, "Erreur: ipc_client_data_create(FMT) a echoue\n");
-        return 1;
-    }
-    if (ipc_client_open(g_state.fmt_client) < 0) {
-        fprintf(stderr, "Erreur: ipc_client_open(FMT) a echoue\n");
+    if (ipc_client_data_create(g_state.fmt_client) < 0 || ipc_client_open(g_state.fmt_client) < 0) {
+        fprintf(stderr, "Erreur: ouverture FMT a echoue\n");
         return 1;
     }
 
@@ -291,39 +305,40 @@ int main(void) {
         ipc_client_log_callback_register(g_state.rfs_client, log_cb, NULL);
         if (ipc_client_data_create(g_state.rfs_client) == 0 &&
             ipc_client_open(g_state.rfs_client) == 0) {
-        pthread_t rfs_tid;
-        pthread_create(&rfs_tid, NULL, rfs_rx_loop, NULL);
+            pthread_t rfs_tid;
+            pthread_create(&rfs_tid, NULL, rfs_rx_loop, NULL);
+            pthread_detach(rfs_tid);
         }
     }
 
     pthread_t fmt_tid;
     pthread_create(&fmt_tid, NULL, fmt_rx_loop, NULL);
+    pthread_detach(fmt_tid);
 
-    /* Demande initiale etat reseau et puissance normale */
+    /* Etat initial: puissance normale + mode 3G/2G CSFB pret pour appels entrants sans VoLTE */
     struct ipc_pwr_phone_state_request_data normal = {
         .state = IPC_PWR_PHONE_STATE_REQUEST_NORMAL
     };
     ipc_client_send(g_state.fmt_client, 0, IPC_PWR_PHONE_STATE, IPC_TYPE_EXEC, &normal, sizeof(normal));
+    unsigned char mode_cs = IPC_NET_MODE_SEL_GSM_UMTS;
+    ipc_client_send(g_state.fmt_client, 0, IPC_NET_MODE_SEL, IPC_TYPE_SET, &mode_cs, 1);
     ipc_client_send(g_state.fmt_client, 0, IPC_NET_SERVING_NETWORK, IPC_TYPE_GET, NULL, 0);
     ipc_client_send(g_state.fmt_client, 0, IPC_NET_REGIST, IPC_TYPE_GET, NULL, 0);
-    if (system("ip -4 addr show rmnet0 2>/dev/null | grep -q 'inet '") == 0)
-        g_state.data_enabled = 1;
-    if (system("ip -4 addr show rmnet0 2>/dev/null | grep -q 'inet '") == 0)
-        g_state.data_enabled = 1;
+
     if (system("ip -4 addr show rmnet0 2>/dev/null | grep -q 'inet '") == 0)
         g_state.data_enabled = 1;
     save_state_json();
 
     unlink(SOCK_PATH);
-    int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    g_srv_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
     strncpy(addr.sun_path, SOCK_PATH, sizeof(addr.sun_path) - 1);
-    bind(srv, (struct sockaddr *)&addr, sizeof(addr));
+    bind(g_srv_fd, (struct sockaddr *)&addr, sizeof(addr));
     chmod(SOCK_PATH, 0666);
-    listen(srv, 8);
+    listen(g_srv_fd, 8);
 
-    while (1) {
-        int cli = accept(srv, NULL, NULL);
+    while (g_running) {
+        int cli = accept(g_srv_fd, NULL, NULL);
         if (cli >= 0) {
             char buf[512] = {0};
             ssize_t n = read(cli, buf, sizeof(buf) - 1);
@@ -331,5 +346,13 @@ int main(void) {
             close(cli);
         }
     }
+
+    /* Restauration propre avant arret (retour Android LTE/3G/2G auto + coupure audio appel) */
+    audio_hal_set_voice_call(0, 0);
+    sync_modem_voice_audio(0, 0);
+    unsigned char mode_auto = IPC_NET_MODE_SEL_GSM_UMTS_LTE;
+    ipc_client_send(g_state.fmt_client, 0, IPC_NET_MODE_SEL, IPC_TYPE_SET, &mode_auto, 1);
+    usleep(100000);
+    unlink(SOCK_PATH);
     return 0;
 }

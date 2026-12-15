@@ -2,33 +2,32 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <unistd.h>
+#include <pthread.h>
 #include <alsa/asoundlib.h>
 #include <alsa/pcm.h>
 #include "telephony.h"
 
-static char *g_xml_buf = NULL;
+static char *g_xml_paths = NULL;
+static char *g_xml_gains = NULL;
 static pthread_t g_pcm_thread;
 static volatile int g_voice_pcm_running = 0;
 
-int audio_hal_init(const char *xml_path) {
-    FILE *f = fopen(xml_path, "rb");
-    if (!f) {
-        perror("[audio_hal] Impossible d'ouvrir mixer_paths.xml");
-        return -1;
-    }
+static char *load_file_buf(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
-    g_xml_buf = malloc(sz + 1);
-    if (!g_xml_buf) {
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) {
         fclose(f);
-        return -1;
+        return NULL;
     }
-    fread(g_xml_buf, 1, sz, f);
-    g_xml_buf[sz] = '\0';
+    fread(buf, 1, (size_t)sz, f);
+    buf[sz] = '\0';
     fclose(f);
-    fprintf(stderr, "[audio_hal] %s charge (%ld octets)\n", xml_path, sz);
-    return 0;
+    return buf;
 }
 
 static void alsa_set_ctl(const char *name, const char *val_str) {
@@ -93,12 +92,39 @@ static int extract_attr(const char *tag, const char *attr, char *out, size_t out
     return 0;
 }
 
-static void apply_path_recursive(const char *path_name, int depth) {
-    if (!g_xml_buf || depth > 8) return;
+static void apply_root_defaults(const char *xml_buf) {
+    if (!xml_buf) return;
+    const char *first_path = strstr(xml_buf, "<path ");
+    if (!first_path) return;
+    const char *cur = xml_buf;
+    while (cur < first_path) {
+        const char *lt = strchr(cur, '<');
+        if (!lt || lt >= first_path) break;
+        const char *gt = strchr(lt, '>');
+        if (!gt || gt >= first_path) break;
+        size_t tag_len = (size_t)(gt - lt + 1);
+        if (tag_len < 512) {
+            char tag[512];
+            memcpy(tag, lt, tag_len);
+            tag[tag_len] = '\0';
+            if (strncmp(tag, "<ctl ", 5) == 0) {
+                char ctl_name[128], ctl_val[128];
+                if (extract_attr(tag, "name", ctl_name, sizeof(ctl_name)) == 0 &&
+                    extract_attr(tag, "value", ctl_val, sizeof(ctl_val)) == 0) {
+                    alsa_set_ctl(ctl_name, ctl_val);
+                }
+            }
+        }
+        cur = gt + 1;
+    }
+}
+
+static void apply_path_in_buf(const char *xml_buf, const char *path_name, int depth) {
+    if (!xml_buf || depth > 8) return;
 
     char needle[128];
     snprintf(needle, sizeof(needle), "<path name=\"%s\">", path_name);
-    const char *start = strstr(g_xml_buf, needle);
+    const char *start = strstr(xml_buf, needle);
     if (!start) return;
 
     start += strlen(needle);
@@ -120,8 +146,10 @@ static void apply_path_recursive(const char *path_name, int depth) {
 
             if (strncmp(tag, "<path ", 6) == 0) {
                 char sub_name[128];
-                if (extract_attr(tag, "name", sub_name, sizeof(sub_name)) == 0)
-                    apply_path_recursive(sub_name, depth + 1);
+                if (extract_attr(tag, "name", sub_name, sizeof(sub_name)) == 0) {
+                    apply_path_in_buf(g_xml_paths, sub_name, depth + 1);
+                    apply_path_in_buf(g_xml_gains, sub_name, depth + 1);
+                }
             } else if (strncmp(tag, "<ctl ", 5) == 0) {
                 char ctl_name[128], ctl_val[128];
                 if (extract_attr(tag, "name", ctl_name, sizeof(ctl_name)) == 0 &&
@@ -136,31 +164,48 @@ static void apply_path_recursive(const char *path_name, int depth) {
 
 void audio_hal_apply_path(const char *path_name) {
     fprintf(stderr, "[audio_hal] Application chemin Android: %s\n", path_name);
-    apply_path_recursive(path_name, 0);
+    apply_path_in_buf(g_xml_paths, path_name, 0);
+    apply_path_in_buf(g_xml_gains, path_name, 0);
 }
 
-/* Maintient les interfaces PCM vocales Calliope (samsung-abox) actives pendant l'appel */
+int audio_hal_init(const char *xml_path) {
+    g_xml_paths = load_file_buf(xml_path);
+    if (!g_xml_paths) {
+        perror("[audio_hal] Impossible d'ouvrir mixer_paths.xml");
+        return -1;
+    }
+    g_xml_gains = load_file_buf("/etc/telephony/mixer_gains.xml");
+    fprintf(stderr, "[audio_hal] %s charge (gains: %s)\n",
+            xml_path, g_xml_gains ? "OK" : "absent");
+
+    apply_root_defaults(g_xml_paths);
+    return 0;
+}
+
 static void *voice_pcm_keepalive(void *arg) {
     (void)arg;
     snd_pcm_t *pcm_play = NULL;
     snd_pcm_t *pcm_cap = NULL;
 
-    snd_pcm_open(&pcm_play, "hw:0,4", SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK);
-    snd_pcm_open(&pcm_cap, "hw:0,10", SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK);
+    if (snd_pcm_open(&pcm_play, "hw:0,4", SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0)
+        fprintf(stderr, "[audio_hal] Avertissement: ouverture hw:0,4 (baseband RX) echouee\n");
+    if (snd_pcm_open(&pcm_cap, "hw:0,10", SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK) < 0)
+        fprintf(stderr, "[audio_hal] Avertissement: ouverture hw:0,10 (baseband TX) echouee\n");
 
     if (pcm_play) {
         if (snd_pcm_set_params(pcm_play, SND_PCM_FORMAT_S16_LE,
                                SND_PCM_ACCESS_RW_INTERLEAVED, 2, 48000, 1, 50000) < 0) {
             snd_pcm_set_params(pcm_play, SND_PCM_FORMAT_S16_LE,
-                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 8000, 1, 50000);
+                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 16000, 1, 50000);
         }
         snd_pcm_prepare(pcm_play);
+        snd_pcm_start(pcm_play);
     }
     if (pcm_cap) {
         if (snd_pcm_set_params(pcm_cap, SND_PCM_FORMAT_S16_LE,
                                SND_PCM_ACCESS_RW_INTERLEAVED, 2, 48000, 1, 50000) < 0) {
             snd_pcm_set_params(pcm_cap, SND_PCM_FORMAT_S16_LE,
-                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 8000, 1, 50000);
+                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 16000, 1, 50000);
         }
         snd_pcm_prepare(pcm_cap);
         snd_pcm_start(pcm_cap);
@@ -170,21 +215,35 @@ static void *voice_pcm_keepalive(void *arg) {
         usleep(100000);
     }
 
-    if (pcm_cap) snd_pcm_close(pcm_cap);
-    if (pcm_play) snd_pcm_close(pcm_play);
+    if (pcm_cap) {
+        snd_pcm_drop(pcm_cap);
+        snd_pcm_close(pcm_cap);
+    }
+    if (pcm_play) {
+        snd_pcm_drop(pcm_play);
+        snd_pcm_close(pcm_play);
+    }
     return NULL;
 }
 
 void audio_hal_set_voice_call(int active, int speaker) {
     if (active) {
+        apply_root_defaults(g_xml_paths);
         alsa_set_ctl("ABOX Audio Mode", "IN_CALL");
         if (speaker) {
             audio_hal_apply_path("incall_nb-speaker");
-            audio_hal_apply_path("communication-speaker-mic");
+            audio_hal_apply_path("incall_nb-speaker-mic");
+            audio_hal_apply_path("gain-incall-nb-speaker");
         } else {
             audio_hal_apply_path("incall_nb-handset");
-            audio_hal_apply_path("communication-handset-mic");
+            audio_hal_apply_path("incall_nb-handset-mic");
+            audio_hal_apply_path("gain-incall-nb-handset");
         }
+        alsa_set_ctl("DAC Gain", speaker ? "55" : "144");
+        if (speaker) alsa_set_ctl("Speaker Volume", "117");
+        alsa_set_ctl("ADC1 Volume", "12");
+        alsa_set_ctl("ADC2 Volume", "12");
+
         if (!g_voice_pcm_running) {
             g_voice_pcm_running = 1;
             pthread_create(&g_pcm_thread, NULL, voice_pcm_keepalive, NULL);
@@ -197,6 +256,7 @@ void audio_hal_set_voice_call(int active, int speaker) {
         alsa_set_ctl("ABOX Audio Mode", "NORMAL");
         alsa_set_ctl("ABOX Sound Type", "MEDIA");
         audio_hal_apply_path("speaker");
+        audio_hal_apply_path("gain-media-speaker");
     }
 }
 
