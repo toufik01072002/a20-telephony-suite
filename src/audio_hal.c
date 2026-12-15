@@ -182,72 +182,78 @@ int audio_hal_init(const char *xml_path) {
     return 0;
 }
 
+/* Maintient les DAI baseband Calliope actifs sans injecter de silence sur la voie descendante */
 static void *voice_pcm_keepalive(void *arg) {
     (void)arg;
-    snd_pcm_t *pcm_play = NULL;
-    snd_pcm_t *pcm_cap = NULL;
+    snd_pcm_t *pcm_rx = NULL;
+    snd_pcm_t *pcm_tx = NULL;
+    short cap_buf[960 * 2];
 
-    if (snd_pcm_open(&pcm_play, "hw:0,4", SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0)
-        fprintf(stderr, "[audio_hal] Avertissement: ouverture hw:0,4 (baseband RX) echouee\n");
-    if (snd_pcm_open(&pcm_cap, "hw:0,10", SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK) < 0)
-        fprintf(stderr, "[audio_hal] Avertissement: ouverture hw:0,10 (baseband TX) echouee\n");
+    /* hw:0,4 (baseband_link) et hw:0,10 (baseband_capture_link) */
+    snd_pcm_open(&pcm_rx, "hw:0,4", SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK);
+    snd_pcm_open(&pcm_tx, "hw:0,10", SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK);
 
-    if (pcm_play) {
-        if (snd_pcm_set_params(pcm_play, SND_PCM_FORMAT_S16_LE,
-                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 48000, 1, 50000) < 0) {
-            snd_pcm_set_params(pcm_play, SND_PCM_FORMAT_S16_LE,
-                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 16000, 1, 50000);
+    if (pcm_rx) {
+        if (snd_pcm_set_params(pcm_rx, SND_PCM_FORMAT_S16_LE,
+                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 48000, 1, 80000) < 0) {
+            snd_pcm_set_params(pcm_rx, SND_PCM_FORMAT_S16_LE,
+                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 16000, 1, 80000);
         }
-        snd_pcm_prepare(pcm_play);
-        snd_pcm_start(pcm_play);
+        snd_pcm_prepare(pcm_rx);
     }
-    if (pcm_cap) {
-        if (snd_pcm_set_params(pcm_cap, SND_PCM_FORMAT_S16_LE,
-                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 48000, 1, 50000) < 0) {
-            snd_pcm_set_params(pcm_cap, SND_PCM_FORMAT_S16_LE,
-                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 16000, 1, 50000);
+    if (pcm_tx) {
+        if (snd_pcm_set_params(pcm_tx, SND_PCM_FORMAT_S16_LE,
+                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 48000, 1, 80000) < 0) {
+            snd_pcm_set_params(pcm_tx, SND_PCM_FORMAT_S16_LE,
+                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 16000, 1, 80000);
         }
-        snd_pcm_prepare(pcm_cap);
-        snd_pcm_start(pcm_cap);
+        snd_pcm_prepare(pcm_tx);
+        snd_pcm_start(pcm_tx);
     }
 
     while (g_voice_pcm_running) {
-        usleep(100000);
+        if (pcm_tx) {
+            snd_pcm_sframes_t r = snd_pcm_readi(pcm_tx, cap_buf, 960);
+            if (r < 0 && r != -EAGAIN) {
+                snd_pcm_recover(pcm_tx, (int)r, 1);
+                snd_pcm_start(pcm_tx);
+            }
+        }
+        usleep(15000);
     }
 
-    if (pcm_cap) {
-        snd_pcm_drop(pcm_cap);
-        snd_pcm_close(pcm_cap);
-    }
-    if (pcm_play) {
-        snd_pcm_drop(pcm_play);
-        snd_pcm_close(pcm_play);
-    }
+    if (pcm_tx) snd_pcm_close(pcm_tx);
+    if (pcm_rx) snd_pcm_close(pcm_rx);
     return NULL;
 }
 
 void audio_hal_set_voice_call(int active, int speaker) {
     if (active) {
+        if (g_voice_pcm_running) {
+            g_voice_pcm_running = 0;
+            pthread_join(g_pcm_thread, NULL);
+        }
         apply_root_defaults(g_xml_paths);
         alsa_set_ctl("ABOX Audio Mode", "IN_CALL");
         if (speaker) {
             audio_hal_apply_path("incall_nb-speaker");
             audio_hal_apply_path("incall_nb-speaker-mic");
             audio_hal_apply_path("gain-incall-nb-speaker");
+            alsa_set_ctl("DAC Gain", "55");
+            alsa_set_ctl("Speaker Volume", "117");
         } else {
             audio_hal_apply_path("incall_nb-handset");
             audio_hal_apply_path("incall_nb-handset-mic");
             audio_hal_apply_path("gain-incall-nb-handset");
+            alsa_set_ctl("EP EP On", "1");
+            alsa_set_ctl("DAC Gain", "144");
+            alsa_set_ctl("Earphone Volume", "0");
         }
-        alsa_set_ctl("DAC Gain", speaker ? "55" : "144");
-        if (speaker) alsa_set_ctl("Speaker Volume", "117");
         alsa_set_ctl("ADC1 Volume", "12");
         alsa_set_ctl("ADC2 Volume", "12");
 
-        if (!g_voice_pcm_running) {
-            g_voice_pcm_running = 1;
-            pthread_create(&g_pcm_thread, NULL, voice_pcm_keepalive, NULL);
-        }
+        g_voice_pcm_running = 1;
+        pthread_create(&g_pcm_thread, NULL, voice_pcm_keepalive, NULL);
     } else {
         if (g_voice_pcm_running) {
             g_voice_pcm_running = 0;
@@ -255,6 +261,7 @@ void audio_hal_set_voice_call(int active, int speaker) {
         }
         alsa_set_ctl("ABOX Audio Mode", "NORMAL");
         alsa_set_ctl("ABOX Sound Type", "MEDIA");
+        apply_root_defaults(g_xml_paths);
         audio_hal_apply_path("speaker");
         audio_hal_apply_path("gain-media-speaker");
     }

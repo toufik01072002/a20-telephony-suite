@@ -11,6 +11,13 @@
 
 static volatile sig_atomic_t g_running = 1;
 static int g_srv_fd = -1;
+static unsigned char g_mseq = 0;
+
+static unsigned char next_mseq(void) {
+    g_mseq++;
+    if (g_mseq == 0 || g_mseq == 0xff) g_mseq = 1;
+    return g_mseq;
+}
 
 struct telephony_state g_state = {
     .lock = PTHREAD_MUTEX_INITIALIZER,
@@ -56,29 +63,29 @@ static void sync_modem_voice_audio(int active, int speaker) {
     memset(&vol, 0, sizeof(vol));
     vol.type = speaker ? IPC_SND_VOLUME_TYPE_SPEAKER : IPC_SND_VOLUME_TYPE_VOICE;
     vol.volume = 5;
-    ipc_client_send(g_state.fmt_client, 0, IPC_SND_SPKR_VOLUME_CTRL, IPC_TYPE_SET, &vol, sizeof(vol));
+    ipc_client_send(g_state.fmt_client, next_mseq(), IPC_SND_SPKR_VOLUME_CTRL, IPC_TYPE_SET, &vol, sizeof(vol));
 
     struct ipc_snd_mic_mute_ctrl_data mute;
     memset(&mute, 0, sizeof(mute));
     mute.mute = active ? 0 : 1;
-    ipc_client_send(g_state.fmt_client, 0, IPC_SND_MIC_MUTE_CTRL, IPC_TYPE_SET, &mute, sizeof(mute));
+    ipc_client_send(g_state.fmt_client, next_mseq(), IPC_SND_MIC_MUTE_CTRL, IPC_TYPE_SET, &mute, sizeof(mute));
 
     struct ipc_snd_audio_path_ctrl_data path;
     memset(&path, 0, sizeof(path));
     path.path = speaker ? IPC_SND_AUDIO_PATH_SPEAKER : IPC_SND_AUDIO_PATH_HANDSET;
-    ipc_client_send(g_state.fmt_client, 0, IPC_SND_AUDIO_PATH_CTRL, IPC_TYPE_SET, &path, sizeof(path));
+    ipc_client_send(g_state.fmt_client, next_mseq(), IPC_SND_AUDIO_PATH_CTRL, IPC_TYPE_SET, &path, sizeof(path));
 
     struct ipc_snd_clock_ctrl_data clk;
     memset(&clk, 0, sizeof(clk));
     clk.sync = active ? 1 : 0;
-    ipc_client_send(g_state.fmt_client, 0, IPC_SND_CLOCK_CTRL, IPC_TYPE_EXEC, &clk, sizeof(clk));
+    ipc_client_send(g_state.fmt_client, next_mseq(), IPC_SND_CLOCK_CTRL, IPC_TYPE_EXEC, &clk, sizeof(clk));
 }
 
 static void handle_rx_message(struct ipc_message *resp) {
     int start_audio = 0, stop_audio = 0, speaker = 0;
 
-    fprintf(stderr, "[rx] cmd=0x%04x type=0x%02x size=%zu\n",
-            resp->command, resp->type, resp->size);
+    fprintf(stderr, "[rx] cmd=0x%04x type=0x%02x aseq=0x%02x size=%zu\n",
+            resp->command, resp->type, resp->aseq, resp->size);
 
     pthread_mutex_lock(&g_state.lock);
     switch (resp->command) {
@@ -213,6 +220,9 @@ static void *fmt_rx_loop(void *arg) {
         if (ipc_client_recv(g_state.fmt_client, &resp) == 0) {
             handle_rx_message(&resp);
             if (resp.data) free(resp.data);
+        } else {
+            /* Eviter toute saturation CPU si poll() se reveille sans trame complete */
+            usleep(20000);
         }
     }
     return NULL;
@@ -230,6 +240,8 @@ static void *rfs_rx_loop(void *arg) {
         if (ipc_client_recv(g_state.rfs_client, &resp) == 0) {
             handle_rfs_message(&resp);
             if (resp.data) free(resp.data);
+        } else {
+            usleep(50000);
         }
     }
     return NULL;
@@ -253,7 +265,7 @@ static void dial_number(const char *num) {
 
     sync_modem_voice_audio(1, g_state.speaker_on);
     audio_hal_set_voice_call(1, g_state.speaker_on);
-    ipc_client_send(g_state.fmt_client, 0, IPC_CALL_OUTGOING, IPC_TYPE_EXEC, &req, sizeof(req));
+    ipc_client_send(g_state.fmt_client, next_mseq(), IPC_CALL_OUTGOING, IPC_TYPE_EXEC, &req, sizeof(req));
 }
 
 static void toggle_data(int enable) {
@@ -264,7 +276,7 @@ static void toggle_data(int enable) {
         pdp.cid = 1;
         pdp.magic = 0x02;
         strncpy((char *)pdp.apn, "djezzy.internet", sizeof(pdp.apn) - 1);
-        ipc_client_send(g_state.fmt_client, 0, IPC_GPRS_DEFINE_PDP_CONTEXT, IPC_TYPE_SET, &pdp, sizeof(pdp));
+        ipc_client_send(g_state.fmt_client, next_mseq(), IPC_GPRS_DEFINE_PDP_CONTEXT, IPC_TYPE_SET, &pdp, sizeof(pdp));
         usleep(150000);
     }
 
@@ -272,7 +284,7 @@ static void toggle_data(int enable) {
     memset(&r, 0, sizeof(r));
     r.enable = enable ? 1 : 0;
     r.cid = 1;
-    ipc_client_send(g_state.fmt_client, 0, IPC_GPRS_PDP_CONTEXT, IPC_TYPE_SET, &r, sizeof(r));
+    ipc_client_send(g_state.fmt_client, next_mseq(), IPC_GPRS_PDP_CONTEXT, IPC_TYPE_SET, &r, sizeof(r));
 
     if (!enable) system("ip link set rmnet0 down 2>/dev/null");
     g_state.data_enabled = enable ? 1 : 0;
@@ -284,11 +296,11 @@ static void process_cli_cmd(char *cmd) {
     if (strncmp(cmd, "DIAL ", 5) == 0) {
         dial_number(cmd + 5);
     } else if (strncmp(cmd, "ANSWER", 6) == 0) {
-        ipc_client_send(g_state.fmt_client, 0, IPC_CALL_ANSWER, IPC_TYPE_EXEC, NULL, 0);
+        ipc_client_send(g_state.fmt_client, next_mseq(), IPC_CALL_ANSWER, IPC_TYPE_EXEC, NULL, 0);
         sync_modem_voice_audio(1, g_state.speaker_on);
         audio_hal_set_voice_call(1, g_state.speaker_on);
     } else if (strncmp(cmd, "HANGUP", 6) == 0) {
-        ipc_client_send(g_state.fmt_client, 0, IPC_CALL_RELEASE, IPC_TYPE_EXEC, NULL, 0);
+        ipc_client_send(g_state.fmt_client, next_mseq(), IPC_CALL_RELEASE, IPC_TYPE_EXEC, NULL, 0);
         audio_hal_set_voice_call(0, 0);
         sync_modem_voice_audio(0, 0);
         pthread_mutex_lock(&g_state.lock);
@@ -306,7 +318,7 @@ static void process_cli_cmd(char *cmd) {
         int m = atoi(cmd + 5);
         g_state.muted = m ? 1 : 0;
         struct ipc_snd_mic_mute_ctrl_data val = { .mute = m ? 1 : 0 };
-        ipc_client_send(g_state.fmt_client, 0, IPC_SND_MIC_MUTE_CTRL, IPC_TYPE_SET, &val, sizeof(val));
+        ipc_client_send(g_state.fmt_client, next_mseq(), IPC_SND_MIC_MUTE_CTRL, IPC_TYPE_SET, &val, sizeof(val));
         audio_hal_set_mute(g_state.muted);
     } else if (strncmp(cmd, "SMS ", 4) == 0) {
         char *sp = strchr(cmd + 4, ' ');
@@ -321,7 +333,7 @@ static void process_cli_cmd(char *cmd) {
         struct ipc_pwr_phone_state_request_data m = {
             .state = ap ? IPC_PWR_PHONE_STATE_REQUEST_LPM : IPC_PWR_PHONE_STATE_REQUEST_NORMAL
         };
-        ipc_client_send(g_state.fmt_client, 0, IPC_PWR_PHONE_STATE, IPC_TYPE_EXEC, &m, sizeof(m));
+        ipc_client_send(g_state.fmt_client, next_mseq(), IPC_PWR_PHONE_STATE, IPC_TYPE_EXEC, &m, sizeof(m));
         g_state.airplane_mode = ap ? 1 : 0;
     }
     save_state_json();
@@ -366,11 +378,11 @@ int main(void) {
     struct ipc_pwr_phone_state_request_data normal = {
         .state = IPC_PWR_PHONE_STATE_REQUEST_NORMAL
     };
-    ipc_client_send(g_state.fmt_client, 0, IPC_PWR_PHONE_STATE, IPC_TYPE_EXEC, &normal, sizeof(normal));
-    ipc_client_send(g_state.fmt_client, 0, IPC_SMS_DEVICE_READY, IPC_TYPE_SET, NULL, 0);
-    ipc_client_send(g_state.fmt_client, 0, IPC_CALL_LIST, IPC_TYPE_GET, NULL, 0);
-    ipc_client_send(g_state.fmt_client, 0, IPC_NET_SERVING_NETWORK, IPC_TYPE_GET, NULL, 0);
-    ipc_client_send(g_state.fmt_client, 0, IPC_NET_REGIST, IPC_TYPE_GET, NULL, 0);
+    ipc_client_send(g_state.fmt_client, next_mseq(), IPC_PWR_PHONE_STATE, IPC_TYPE_EXEC, &normal, sizeof(normal));
+    ipc_client_send(g_state.fmt_client, next_mseq(), IPC_SMS_DEVICE_READY, IPC_TYPE_SET, NULL, 0);
+    ipc_client_send(g_state.fmt_client, next_mseq(), IPC_CALL_LIST, IPC_TYPE_GET, NULL, 0);
+    ipc_client_send(g_state.fmt_client, next_mseq(), IPC_NET_SERVING_NETWORK, IPC_TYPE_GET, NULL, 0);
+    ipc_client_send(g_state.fmt_client, next_mseq(), IPC_NET_REGIST, IPC_TYPE_GET, NULL, 0);
 
     if (system("ip -4 addr show rmnet0 2>/dev/null | grep -q 'inet '") == 0)
         g_state.data_enabled = 1;
