@@ -58,20 +58,27 @@ static void sync_modem_voice_audio(int active, int speaker) {
     vol.volume = 5;
     ipc_client_send(g_state.fmt_client, 0, IPC_SND_SPKR_VOLUME_CTRL, IPC_TYPE_SET, &vol, sizeof(vol));
 
-    struct ipc_snd_mic_mute_ctrl_data mute = { .mute = active ? 0 : 1 };
+    struct ipc_snd_mic_mute_ctrl_data mute;
+    memset(&mute, 0, sizeof(mute));
+    mute.mute = active ? 0 : 1;
     ipc_client_send(g_state.fmt_client, 0, IPC_SND_MIC_MUTE_CTRL, IPC_TYPE_SET, &mute, sizeof(mute));
 
-    struct ipc_snd_audio_path_ctrl_data path = {
-        .path = speaker ? IPC_SND_AUDIO_PATH_SPEAKER : IPC_SND_AUDIO_PATH_HANDSET
-    };
+    struct ipc_snd_audio_path_ctrl_data path;
+    memset(&path, 0, sizeof(path));
+    path.path = speaker ? IPC_SND_AUDIO_PATH_SPEAKER : IPC_SND_AUDIO_PATH_HANDSET;
     ipc_client_send(g_state.fmt_client, 0, IPC_SND_AUDIO_PATH_CTRL, IPC_TYPE_SET, &path, sizeof(path));
 
-    unsigned char clk = active ? 0x01 : 0x00;
-    ipc_client_send(g_state.fmt_client, 0, IPC_SND_CLOCK_CTRL, IPC_TYPE_EXEC, &clk, 1);
+    struct ipc_snd_clock_ctrl_data clk;
+    memset(&clk, 0, sizeof(clk));
+    clk.sync = active ? 1 : 0;
+    ipc_client_send(g_state.fmt_client, 0, IPC_SND_CLOCK_CTRL, IPC_TYPE_EXEC, &clk, sizeof(clk));
 }
 
 static void handle_rx_message(struct ipc_message *resp) {
     int start_audio = 0, stop_audio = 0, speaker = 0;
+
+    fprintf(stderr, "[rx] cmd=0x%04x type=0x%02x size=%zu\n",
+            resp->command, resp->type, resp->size);
 
     pthread_mutex_lock(&g_state.lock);
     switch (resp->command) {
@@ -102,6 +109,7 @@ static void handle_rx_message(struct ipc_message *resp) {
         case IPC_CALL_STATUS:
             if (resp->size >= sizeof(struct ipc_call_status_data)) {
                 struct ipc_call_status_data *d = resp->data;
+                fprintf(stderr, "[call] status=0x%02x reason=0x%02x\n", d->status, d->reason);
                 if (d->status == IPC_CALL_STATUS_CONNECTED) {
                     snprintf(g_state.call_state, sizeof(g_state.call_state), "ACTIVE");
                     start_audio = 1;
@@ -111,6 +119,14 @@ static void handle_rx_message(struct ipc_message *resp) {
                     g_state.remote_number[0] = '\0';
                     stop_audio = 1;
                 }
+            }
+            break;
+
+        case IPC_SMS_SEND_MSG:
+            if (resp->size >= sizeof(struct ipc_sms_send_msg_response_data)) {
+                struct ipc_sms_send_msg_response_data *s = resp->data;
+                fprintf(stderr, "[sms] send_resp type=0x%02x ack=0x%04x id=%u\n",
+                        s->type, s->ack, s->id);
             }
             break;
 
@@ -148,6 +164,43 @@ static void handle_rx_message(struct ipc_message *resp) {
     save_state_json();
 }
 
+static void handle_rfs_message(struct ipc_message *resp) {
+    if (resp->command == IPC_RFS_NV_READ_ITEM &&
+        resp->size >= sizeof(struct ipc_rfs_nv_read_item_request_data)) {
+        struct ipc_rfs_nv_read_item_request_data *req = resp->data;
+        struct ipc_rfs_nv_read_item_response_header hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        void *nv_data = ipc_nv_data_read(g_state.rfs_client, req->length, req->offset);
+        if (!nv_data) {
+            hdr.confirm = 0;
+            ipc_client_send(g_state.rfs_client, resp->aseq, IPC_RFS_NV_READ_ITEM, IPC_TYPE_NOTI, &hdr, sizeof(hdr));
+            return;
+        }
+        hdr.confirm = 1;
+        hdr.offset = req->offset;
+        hdr.length = req->length;
+        size_t sz = ipc_rfs_nv_data_item_size_setup(&hdr, nv_data, req->length);
+        void *buf = ipc_rfs_nv_read_item_setup(&hdr, nv_data, req->length);
+        if (buf && sz > 0) {
+            ipc_client_send(g_state.rfs_client, resp->aseq, IPC_RFS_NV_READ_ITEM, IPC_TYPE_NOTI, buf, sz);
+            free(buf);
+        }
+        free(nv_data);
+    } else if (resp->command == IPC_RFS_NV_WRITE_ITEM &&
+               resp->size >= sizeof(struct ipc_rfs_nv_write_item_request_header)) {
+        struct ipc_rfs_nv_write_item_request_header *req = resp->data;
+        struct ipc_rfs_nv_write_item_response_data ack;
+        memset(&ack, 0, sizeof(ack));
+        void *nv_data = ipc_rfs_nv_write_item_extract(resp->data, resp->size);
+        if (nv_data && ipc_nv_data_write(g_state.rfs_client, nv_data, req->length, req->offset) == 0) {
+            ack.confirm = 1;
+            ack.offset = req->offset;
+            ack.length = req->length;
+        }
+        ipc_client_send(g_state.rfs_client, resp->aseq, IPC_RFS_NV_WRITE_ITEM, IPC_TYPE_NOTI, &ack, sizeof(ack));
+    }
+}
+
 static void *fmt_rx_loop(void *arg) {
     (void)arg;
     struct ipc_message resp;
@@ -175,6 +228,7 @@ static void *rfs_rx_loop(void *arg) {
         }
         memset(&resp, 0, sizeof(resp));
         if (ipc_client_recv(g_state.rfs_client, &resp) == 0) {
+            handle_rfs_message(&resp);
             if (resp.data) free(resp.data);
         }
     }
@@ -262,13 +316,6 @@ static void process_cli_cmd(char *cmd) {
         }
     } else if (strncmp(cmd, "DATA ", 5) == 0) {
         toggle_data(atoi(cmd + 5));
-    } else if (strncmp(cmd, "NETMODE 3G", 10) == 0) {
-        unsigned char m = IPC_NET_MODE_SEL_GSM_UMTS;
-        ipc_client_send(g_state.fmt_client, 0, IPC_NET_MODE_SEL, IPC_TYPE_SET, &m, 1);
-    } else if (strncmp(cmd, "NETMODE 4G", 10) == 0) {
-        fprintf(stderr,
-            "[telephony] NETMODE 4G indisponible: libsamsung-ipc actuelle "
-            "ne definit aucun selecteur LTE pour ce modem.\n");
     } else if (strncmp(cmd, "AIRPLANE ", 9) == 0) {
         int ap = atoi(cmd + 9);
         struct ipc_pwr_phone_state_request_data m = {
@@ -316,13 +363,12 @@ int main(void) {
     pthread_create(&fmt_tid, NULL, fmt_rx_loop, NULL);
     pthread_detach(fmt_tid);
 
-    /* Etat initial: puissance normale + mode 3G/2G CSFB pret pour appels entrants sans VoLTE */
     struct ipc_pwr_phone_state_request_data normal = {
         .state = IPC_PWR_PHONE_STATE_REQUEST_NORMAL
     };
     ipc_client_send(g_state.fmt_client, 0, IPC_PWR_PHONE_STATE, IPC_TYPE_EXEC, &normal, sizeof(normal));
-    unsigned char mode_cs = IPC_NET_MODE_SEL_GSM_UMTS;
-    ipc_client_send(g_state.fmt_client, 0, IPC_NET_MODE_SEL, IPC_TYPE_SET, &mode_cs, 1);
+    ipc_client_send(g_state.fmt_client, 0, IPC_SMS_DEVICE_READY, IPC_TYPE_SET, NULL, 0);
+    ipc_client_send(g_state.fmt_client, 0, IPC_CALL_LIST, IPC_TYPE_GET, NULL, 0);
     ipc_client_send(g_state.fmt_client, 0, IPC_NET_SERVING_NETWORK, IPC_TYPE_GET, NULL, 0);
     ipc_client_send(g_state.fmt_client, 0, IPC_NET_REGIST, IPC_TYPE_GET, NULL, 0);
 
@@ -348,12 +394,8 @@ int main(void) {
         }
     }
 
-    /* Arret propre: audio coupe; seul le mode GSM/UMTS connu de l'API est disponible. */
     audio_hal_set_voice_call(0, 0);
     sync_modem_voice_audio(0, 0);
-    unsigned char mode_exit = IPC_NET_MODE_SEL_GSM_UMTS;
-    ipc_client_send(g_state.fmt_client, 0, IPC_NET_MODE_SEL, IPC_TYPE_SET, &mode_exit, 1);
-    usleep(100000);
     unlink(SOCK_PATH);
     return 0;
 }

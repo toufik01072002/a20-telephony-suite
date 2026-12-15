@@ -79,14 +79,15 @@ static void unpack_gsm7(const unsigned char *in, int septet_len, char *out) {
 }
 
 int sms_send_text(struct ipc_client *client, const char *number, const char *text) {
+    /* SMSC Djezzy Algerie : +213770000050 */
     const unsigned char djezzy_smsc[] = { 0x91, 0x12, 0x73, 0x07, 0x00, 0x00, 0x05 };
 
     unsigned char tpdu[200];
     memset(tpdu, 0, sizeof(tpdu));
     int tpos = 0;
 
-    tpdu[tpos++] = 0x11;
-    tpdu[tpos++] = 0x00;
+    tpdu[tpos++] = 0x11; /* SMS-SUBMIT + VP relative */
+    tpdu[tpos++] = 0x00; /* TP-MR */
 
     int num_digits = 0;
     int num_bytes = encode_semi_octets(number, &tpdu[tpos + 2], &num_digits);
@@ -94,22 +95,23 @@ int sms_send_text(struct ipc_client *client, const char *number, const char *tex
     tpdu[tpos++] = (number[0] == '+') ? 0x91 : 0x81;
     tpos += num_bytes;
 
-    tpdu[tpos++] = 0x00;
-    tpdu[tpos++] = 0x00;
-    tpdu[tpos++] = 0xAA;
+    tpdu[tpos++] = 0x00; /* TP-PID */
+    tpdu[tpos++] = 0x00; /* TP-DCS: GSM 7-bit */
+    tpdu[tpos++] = 0xAA; /* TP-VP: 4 jours */
 
     int septets = 0;
     int packed_len = pack_gsm7(text, &tpdu[tpos + 1], &septets);
     tpdu[tpos++] = (unsigned char)septets;
     tpos += packed_len;
 
+    /* Aligné sur libsamsung-ril/sms.c (ligne 121: IPC_SMS_TYPE_OUTGOING + ordre tpdu/smsc) */
     struct ipc_sms_send_msg_request_header hdr;
     memset(&hdr, 0, sizeof(hdr));
-    hdr.type = IPC_SMS_TYPE_POINT_TO_POINT;
+    hdr.type = IPC_SMS_TYPE_OUTGOING;
     hdr.msg_type = IPC_SMS_MSG_TYPE_SINGLE;
 
-    size_t frame_sz = ipc_sms_send_msg_size_setup(&hdr, djezzy_smsc, sizeof(djezzy_smsc), tpdu, (size_t)tpos);
-    void *frame = ipc_sms_send_msg_setup(&hdr, djezzy_smsc, sizeof(djezzy_smsc), tpdu, (size_t)tpos);
+    size_t frame_sz = ipc_sms_send_msg_size_setup(&hdr, tpdu, (size_t)tpos, djezzy_smsc, sizeof(djezzy_smsc));
+    void *frame = ipc_sms_send_msg_setup(&hdr, tpdu, (size_t)tpos, djezzy_smsc, sizeof(djezzy_smsc));
     if (!frame || frame_sz == 0) {
         fprintf(stderr, "[sms_pdu] Echec construction trame IPC_SMS_SEND_MSG\n");
         return -1;
