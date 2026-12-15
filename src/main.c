@@ -266,8 +266,9 @@ static void process_cli_cmd(char *cmd) {
         unsigned char m = IPC_NET_MODE_SEL_GSM_UMTS;
         ipc_client_send(g_state.fmt_client, 0, IPC_NET_MODE_SEL, IPC_TYPE_SET, &m, 1);
     } else if (strncmp(cmd, "NETMODE 4G", 10) == 0) {
-        unsigned char m = IPC_NET_MODE_SEL_GSM_UMTS_LTE;
-        ipc_client_send(g_state.fmt_client, 0, IPC_NET_MODE_SEL, IPC_TYPE_SET, &m, 1);
+        fprintf(stderr,
+            "[telephony] NETMODE 4G indisponible: libsamsung-ipc actuelle "
+            "ne definit aucun selecteur LTE pour ce modem.\n");
     } else if (strncmp(cmd, "AIRPLANE ", 9) == 0) {
         int ap = atoi(cmd + 9);
         struct ipc_pwr_phone_state_request_data m = {
@@ -347,11 +348,11 @@ int main(void) {
         }
     }
 
-    /* Restauration propre avant arret (retour Android LTE/3G/2G auto + coupure audio appel) */
+    /* Arret propre: audio coupe; seul le mode GSM/UMTS connu de l'API est disponible. */
     audio_hal_set_voice_call(0, 0);
     sync_modem_voice_audio(0, 0);
-    unsigned char mode_auto = IPC_NET_MODE_SEL_GSM_UMTS_LTE;
-    ipc_client_send(g_state.fmt_client, 0, IPC_NET_MODE_SEL, IPC_TYPE_SET, &mode_auto, 1);
+    unsigned char mode_exit = IPC_NET_MODE_SEL_GSM_UMTS;
+    ipc_client_send(g_state.fmt_client, 0, IPC_NET_MODE_SEL, IPC_TYPE_SET, &mode_exit, 1);
     usleep(100000);
     unlink(SOCK_PATH);
     return 0;
