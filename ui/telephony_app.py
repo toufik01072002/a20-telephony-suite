@@ -180,6 +180,16 @@ class TelephonyApp(tk.Tk):
         )
         self.btn_ap.pack(fill="x", pady=10)
 
+        tk.Button(
+            frm, text="Forcer 3G (Appels Entrants/Sortants)", bg="#1565C0", fg="#FFFFFF",
+            font=("Sans", 10, "bold"), pady=12, relief="flat", command=lambda: send_cmd("NETMODE 3G")
+        ).pack(fill="x", pady=8)
+
+        tk.Button(
+            frm, text="Mode 4G LTE Auto", bg="#00695C", fg="#FFFFFF",
+            font=("Sans", 10, "bold"), pady=12, relief="flat", command=lambda: send_cmd("NETMODE 4G")
+        ).pack(fill="x", pady=8)
+
     def _on_call_or_answer(self):
         if self.state_data.get("call_state") == "INCOMING":
             send_cmd("ANSWER")

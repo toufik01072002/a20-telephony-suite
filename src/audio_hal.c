@@ -149,13 +149,19 @@ static void *voice_pcm_keepalive(void *arg) {
     snd_pcm_open(&pcm_cap, "hw:0,10", SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK);
 
     if (pcm_play) {
-        snd_pcm_set_params(pcm_play, SND_PCM_FORMAT_S16_LE,
-                           SND_PCM_ACCESS_RW_INTERLEAVED, 2, 16000, 1, 50000);
+        if (snd_pcm_set_params(pcm_play, SND_PCM_FORMAT_S16_LE,
+                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 48000, 1, 50000) < 0) {
+            snd_pcm_set_params(pcm_play, SND_PCM_FORMAT_S16_LE,
+                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 8000, 1, 50000);
+        }
         snd_pcm_prepare(pcm_play);
     }
     if (pcm_cap) {
-        snd_pcm_set_params(pcm_cap, SND_PCM_FORMAT_S16_LE,
-                           SND_PCM_ACCESS_RW_INTERLEAVED, 2, 16000, 1, 50000);
+        if (snd_pcm_set_params(pcm_cap, SND_PCM_FORMAT_S16_LE,
+                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 48000, 1, 50000) < 0) {
+            snd_pcm_set_params(pcm_cap, SND_PCM_FORMAT_S16_LE,
+                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 8000, 1, 50000);
+        }
         snd_pcm_prepare(pcm_cap);
         snd_pcm_start(pcm_cap);
     }
@@ -171,6 +177,7 @@ static void *voice_pcm_keepalive(void *arg) {
 
 void audio_hal_set_voice_call(int active, int speaker) {
     if (active) {
+        alsa_set_ctl("ABOX Audio Mode", "IN_CALL");
         if (speaker) {
             audio_hal_apply_path("incall_nb-speaker");
             audio_hal_apply_path("communication-speaker-mic");
@@ -187,6 +194,7 @@ void audio_hal_set_voice_call(int active, int speaker) {
             g_voice_pcm_running = 0;
             pthread_join(g_pcm_thread, NULL);
         }
+        alsa_set_ctl("ABOX Audio Mode", "NORMAL");
         alsa_set_ctl("ABOX Sound Type", "MEDIA");
         audio_hal_apply_path("speaker");
     }

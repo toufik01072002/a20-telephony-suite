@@ -131,6 +131,8 @@ static void handle_rx_message(struct ipc_message *resp) {
     } else if (stop_audio) {
         audio_hal_set_voice_call(0, 0);
         sync_modem_voice_audio(0, 0);
+        unsigned char mode_auto = IPC_NET_MODE_SEL_GSM_UMTS_LTE;
+        ipc_client_send(g_state.fmt_client, 0, IPC_NET_MODE_SEL, IPC_TYPE_SET, &mode_auto, 1);
     }
     save_state_json();
 }
@@ -249,6 +251,12 @@ static void process_cli_cmd(char *cmd) {
         }
     } else if (strncmp(cmd, "DATA ", 5) == 0) {
         toggle_data(atoi(cmd + 5));
+    } else if (strncmp(cmd, "NETMODE 3G", 10) == 0) {
+        unsigned char m = IPC_NET_MODE_SEL_GSM_UMTS;
+        ipc_client_send(g_state.fmt_client, 0, IPC_NET_MODE_SEL, IPC_TYPE_SET, &m, 1);
+    } else if (strncmp(cmd, "NETMODE 4G", 10) == 0) {
+        unsigned char m = IPC_NET_MODE_SEL_GSM_UMTS_LTE;
+        ipc_client_send(g_state.fmt_client, 0, IPC_NET_MODE_SEL, IPC_TYPE_SET, &m, 1);
     } else if (strncmp(cmd, "AIRPLANE ", 9) == 0) {
         int ap = atoi(cmd + 9);
         struct ipc_pwr_phone_state_request_data m = {

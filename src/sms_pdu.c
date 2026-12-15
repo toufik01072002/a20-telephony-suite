@@ -87,7 +87,10 @@ int sms_send_text(struct ipc_client *client, const char *number, const char *tex
     hdr->msg_type = IPC_SMS_MSG_TYPE_SINGLE;
 
     int pos = sizeof(*hdr);
-    buf[pos++] = 0x00; /* SMSC length = 0 (utilise le SMSC SIM Djezzy par défaut) */
+    /* SMSC Djezzy Algerie (+213770000050) */
+    const unsigned char djezzy_smsc[] = { 0x07, 0x91, 0x12, 0x73, 0x07, 0x00, 0x50, 0xF0 };
+    memcpy(&buf[pos], djezzy_smsc, sizeof(djezzy_smsc));
+    pos += sizeof(djezzy_smsc);
     buf[pos++] = 0x11; /* SMS-SUBMIT + VP relative */
     buf[pos++] = 0x00; /* TP-MR */
 
@@ -109,7 +112,7 @@ int sms_send_text(struct ipc_client *client, const char *number, const char *tex
     hdr->length = (unsigned short)(pos - sizeof(*hdr));
     append_sms_json("OUT", number, text);
 
-    return ipc_client_send(client, 0, IPC_SMS_SEND_MSG, IPC_TYPE_EXEC, buf, pos);
+    return ipc_client_send(client, 0, IPC_SMS_SEND_MSG, IPC_TYPE_SET, buf, pos);
 }
 
 void sms_handle_incoming(struct ipc_client *client, const void *data, size_t size) {
