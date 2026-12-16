@@ -82,7 +82,7 @@ static void sync_modem_voice_audio(int active, int speaker) {
 }
 
 static void handle_rx_message(struct ipc_message *resp) {
-    int start_audio = 0, stop_audio = 0, speaker = 0;
+    int start_audio = 0, stop_audio = 0, speaker = 0, query_call_list = 0;
 
     fprintf(stderr, "[rx] cmd=0x%04x type=0x%02x aseq=0x%02x size=%zu",
             resp->command, resp->type, resp->aseq, resp->size);
@@ -121,7 +121,29 @@ static void handle_rx_message(struct ipc_message *resp) {
             snprintf(g_state.call_state, sizeof(g_state.call_state), "INCOMING");
             if (g_state.remote_number[0] == '\0')
                 snprintf(g_state.remote_number, sizeof(g_state.remote_number), "Appel entrant");
+            query_call_list = 1;
             break;
+
+        case IPC_CALL_LIST: {
+            unsigned int count = ipc_call_list_response_count_extract(resp->data, resp->size);
+            fprintf(stderr, "[call] IPC_CALL_LIST count=%u\n", count);
+            for (unsigned int i = 0; i < count; i++) {
+                struct ipc_call_list_entry *entry = ipc_call_list_response_entry_extract(resp->data, resp->size, i);
+                char *num = ipc_call_list_response_entry_number_extract(resp->data, resp->size, i);
+                if (entry) {
+                    fprintf(stderr, "[call] entry[%u] idx=%u dir=0x%02x status=0x%02x num=%s\n",
+                            i, entry->idx, entry->direction, entry->status, num ? num : "");
+                    if (num && num[0] != '\0')
+                        snprintf(g_state.remote_number, sizeof(g_state.remote_number), "%s", num);
+                    if (entry->direction == IPC_CALL_DIRECTION_MT &&
+                        (entry->status == IPC_CALL_STATUS_WAITING || entry->status == IPC_CALL_STATUS_ALERTING)) {
+                        snprintf(g_state.call_state, sizeof(g_state.call_state), "INCOMING");
+                    }
+                }
+                if (num) free(num);
+            }
+            break;
+        }
 
         case IPC_CALL_STATUS:
             if (resp->size >= sizeof(struct ipc_call_status_data)) {
@@ -136,6 +158,13 @@ static void handle_rx_message(struct ipc_message *resp) {
                     snprintf(g_state.call_state, sizeof(g_state.call_state), "IDLE");
                     g_state.remote_number[0] = '\0';
                     stop_audio = 1;
+                } else if (d->status == IPC_CALL_STATUS_WAITING ||
+                           (strcmp(g_state.call_state, "IDLE") == 0 &&
+                            (d->status == IPC_CALL_STATUS_DIALING || d->status == IPC_CALL_STATUS_ALERTING))) {
+                    snprintf(g_state.call_state, sizeof(g_state.call_state), "INCOMING");
+                    if (g_state.remote_number[0] == '\0')
+                        snprintf(g_state.remote_number, sizeof(g_state.remote_number), "Appel entrant");
+                    query_call_list = 1;
                 }
             }
             break;
@@ -172,7 +201,11 @@ static void handle_rx_message(struct ipc_message *resp) {
     }
     pthread_mutex_unlock(&g_state.lock);
 
-if (start_audio) {
+    if (query_call_list) {
+        ipc_client_send(g_state.fmt_client, next_mseq(), IPC_CALL_LIST, IPC_TYPE_GET, NULL, 0);
+    }
+
+    if (start_audio) {
         sync_modem_voice_audio(1, speaker);
         audio_hal_set_voice_call(1, speaker);
     } else if (stop_audio) {
@@ -181,6 +214,7 @@ if (start_audio) {
     }
     save_state_json();
 }
+
 static void handle_rfs_message(struct ipc_message *resp) {
     if (resp->command == IPC_RFS_NV_READ_ITEM &&
         resp->size >= sizeof(struct ipc_rfs_nv_read_item_request_data)) {
@@ -257,19 +291,15 @@ static void *rfs_rx_loop(void *arg) {
 }
 
 static void dial_number(const char *num) {
-    /* Trame IpcTxCallOriginate exacte de 92 octets validee sur Shannon 310 (SM-A205W) */
-    unsigned char payload[92];
-    memset(payload, 0, sizeof(payload));
-    size_t nlen = strlen(num);
-    if (nlen > 86) nlen = 86;
-
-    payload[0] = 0x00;
-    payload[1] = 0x03; /* call_type = 0x0300 (CSFB Voice) */
-    payload[2] = 0x00; /* clir = default */
-    payload[3] = (unsigned char)nlen;
-    payload[4] = (num[0] == '+') ? 0x11 : 0x21; /* TON/NPI Shannon 310 */
-    memcpy(&payload[5], num, nlen);
-    payload[91] = 0x00;
+    struct ipc_call_outgoing_data req;
+    memset(&req, 0, sizeof(req));
+    if (ipc_call_outgoing_setup(&req, IPC_CALL_TYPE_VOICE,
+                                IPC_CALL_IDENTITY_DEFAULT,
+                                (num[0] == '+') ? IPC_CALL_PREFIX_INTL : IPC_CALL_PREFIX_NONE,
+                                num) < 0) {
+        fprintf(stderr, "Numero invalide ou impossible a encoder\n");
+        return;
+    }
 
     pthread_mutex_lock(&g_state.lock);
     snprintf(g_state.call_state, sizeof(g_state.call_state), "DIALING");
@@ -277,7 +307,7 @@ static void dial_number(const char *num) {
     pthread_mutex_unlock(&g_state.lock);
 
     audio_hal_set_voice_call(1, g_state.speaker_on);
-    ipc_client_send(g_state.fmt_client, next_mseq(), IPC_CALL_OUTGOING, IPC_TYPE_EXEC, payload, sizeof(payload));
+    ipc_client_send(g_state.fmt_client, next_mseq(), IPC_CALL_OUTGOING, IPC_TYPE_EXEC, &req, sizeof(req));
     sync_modem_voice_audio(1, g_state.speaker_on);
 }
 
@@ -399,10 +429,14 @@ int main(void) {
     };
     ipc_client_send(g_state.fmt_client, next_mseq(), IPC_PWR_PHONE_STATE, IPC_TYPE_EXEC, &normal, sizeof(normal));
 
-    unsigned char domain = 0x03;
-    ipc_client_send(g_state.fmt_client, next_mseq(), IPC_NET_SERVICE_DOMAIN_CONFIG, IPC_TYPE_SET, &domain, 1);
+    /* Activer le domaine CS+PS avec la structure complete libsamsung-ipc */
+    struct ipc_net_service_domain_config_data dom;
+    memset(&dom, 0, sizeof(dom));
+    dom.domain = IPC_NET_SERVICE_DOMAIN_CS_PS;
+    ipc_client_send(g_state.fmt_client, next_mseq(), IPC_NET_SERVICE_DOMAIN_CONFIG, IPC_TYPE_SET, &dom, sizeof(dom));
 
     ipc_client_send(g_state.fmt_client, next_mseq(), IPC_SMS_DEVICE_READY, IPC_TYPE_SET, NULL, 0);
+    ipc_client_send(g_state.fmt_client, next_mseq(), IPC_CALL_LIST, IPC_TYPE_GET, NULL, 0);
     ipc_client_send(g_state.fmt_client, next_mseq(), IPC_NET_SERVING_NETWORK, IPC_TYPE_GET, NULL, 0);
     ipc_client_send(g_state.fmt_client, next_mseq(), IPC_NET_REGIST, IPC_TYPE_GET, NULL, 0);
 
@@ -431,5 +465,5 @@ int main(void) {
     audio_hal_set_voice_call(0, 0);
     sync_modem_voice_audio(0, 0);
     unlink(SOCK_PATH);
-    return 0;
+return 0;
 }
