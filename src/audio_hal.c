@@ -67,57 +67,71 @@ int audio_hal_init(const char *xml_path) {
     return 0;
 }
 
-static snd_pcm_t *open_cap_pcm(const char *dev) {
+static snd_pcm_t *open_voice_dai(const char *dev, snd_pcm_stream_t dir) {
     snd_pcm_t *pcm = NULL;
-    int err = snd_pcm_open(&pcm, dev, SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK);
+    snd_pcm_hw_params_t *hw;
+    unsigned int rate = 48000;
+    unsigned int channels = 2;
+
+    int err = snd_pcm_open(&pcm, dev, dir, SND_PCM_NONBLOCK);
     if (err < 0) {
-        fprintf(stderr, "[audio_hal] snd_pcm_open(%s) echoue: %s\n", dev, snd_strerror(err));
+        fprintf(stderr, "[audio_hal] open(%s) ignore: %s\n", dev, snd_strerror(err));
         return NULL;
     }
-    if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE,
-                           SND_PCM_ACCESS_RW_INTERLEAVED, 2, 16000, 1, 80000) < 0) {
-        fprintf(stderr, "[audio_hal] snd_pcm_set_params(%s) echoue\n", dev);
+
+    snd_pcm_hw_params_alloca(&hw);
+    snd_pcm_hw_params_any(pcm, hw);
+    snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED);
+    snd_pcm_hw_params_set_format(pcm, hw, SND_PCM_FORMAT_S16_LE);
+    snd_pcm_hw_params_set_channels_near(pcm, hw, &channels);
+    snd_pcm_hw_params_set_rate_near(pcm, hw, &rate, 0);
+
+    err = snd_pcm_hw_params(pcm, hw);
+    if (err < 0) {
+        fprintf(stderr, "[audio_hal] hw_params(%s) ignore: %s\n", dev, snd_strerror(err));
         snd_pcm_close(pcm);
         return NULL;
     }
+
     snd_pcm_prepare(pcm);
-    snd_pcm_start(pcm);
+    if (dir == SND_PCM_STREAM_CAPTURE) {
+        snd_pcm_start(pcm);
+    }
+    fprintf(stderr, "[audio_hal] DAI %s ouvert (%u Hz, %u ch)\n", dev, rate, channels);
     return pcm;
 }
 
-/* Maintient les widgets DAPM Calliope actifs via hw:0,10 et hw:0,11 (identique a voice-audio.sh) */
+/* Ouvre les 4 DAI Calliope Android (hw:0,4, hw:0,10, hw:0,2, hw:0,11) a 48kHz Stereo */
 static void *voice_pcm_keepalive(void *arg) {
     (void)arg;
-    snd_pcm_t *pcm10 = open_cap_pcm("hw:0,10");
-    snd_pcm_t *pcm11 = open_cap_pcm("hw:0,11");
-    short buf[640 * 2];
+    snd_pcm_t *p_rx1 = open_voice_dai("hw:0,4", SND_PCM_STREAM_PLAYBACK);
+    snd_pcm_t *p_tx1 = open_voice_dai("hw:0,10", SND_PCM_STREAM_CAPTURE);
+    snd_pcm_t *p_rx2 = open_voice_dai("hw:0,2", SND_PCM_STREAM_PLAYBACK);
+    snd_pcm_t *p_tx2 = open_voice_dai("hw:0,11", SND_PCM_STREAM_CAPTURE);
+    short buf[960 * 2];
 
     while (g_voice_pcm_running) {
-        if (pcm10) {
-            snd_pcm_sframes_t r = snd_pcm_readi(pcm10, buf, 640);
+        if (p_tx1) {
+            snd_pcm_sframes_t r = snd_pcm_readi(p_tx1, buf, 960);
             if (r < 0 && r != -EAGAIN) {
-                snd_pcm_recover(pcm10, (int)r, 1);
-                snd_pcm_start(pcm10);
+                snd_pcm_recover(p_tx1, (int)r, 1);
+                snd_pcm_start(p_tx1);
             }
         }
-        if (pcm11) {
-            snd_pcm_sframes_t r = snd_pcm_readi(pcm11, buf, 640);
+        if (p_tx2) {
+            snd_pcm_sframes_t r = snd_pcm_readi(p_tx2, buf, 960);
             if (r < 0 && r != -EAGAIN) {
-                snd_pcm_recover(pcm11, (int)r, 1);
-                snd_pcm_start(pcm11);
+                snd_pcm_recover(p_tx2, (int)r, 1);
+                snd_pcm_start(p_tx2);
             }
         }
         usleep(15000);
     }
 
-    if (pcm10) {
-        snd_pcm_drop(pcm10);
-        snd_pcm_close(pcm10);
-    }
-    if (pcm11) {
-        snd_pcm_drop(pcm11);
-        snd_pcm_close(pcm11);
-    }
+    if (p_tx1) { snd_pcm_drop(p_tx1); snd_pcm_close(p_tx1); }
+    if (p_tx2) { snd_pcm_drop(p_tx2); snd_pcm_close(p_tx2); }
+    if (p_rx1) { snd_pcm_drop(p_rx1); snd_pcm_close(p_rx1); }
+    if (p_rx2) { snd_pcm_drop(p_rx2); snd_pcm_close(p_rx2); }
     return NULL;
 }
 
@@ -132,7 +146,6 @@ void audio_hal_set_voice_call(int active, int speaker) {
         fprintf(stderr, "[audio_hal] Activation voix Calliope (%s)\n", speaker ? "SPEAKER" : "HANDSET");
         system("killall -STOP pipewire wireplumber 2>/dev/null || true");
 
-        /* 1. Matrice DSP Calliope (IN_CALL + ASRC vocal) */
         alsa_set_ctl("ABOX Audio Mode", "IN_CALL");
         alsa_set_ctl("ABOX SPUS ASRC0", "On");
         alsa_set_ctl("ABOX SPUM ASRC2", "On");
@@ -145,14 +158,12 @@ void audio_hal_set_voice_call(int active, int speaker) {
         alsa_set_ctl("ABOX NSRC1", "UAIF0");
         alsa_set_ctl("ABOX NSRC3", "UAIF3");
 
-        /* 2. Micros MIC1 + MIC2 */
         alsa_set_ctl("ADCL Mixer MIC1L Switch", "1");
         alsa_set_ctl("ADCR Mixer MIC2R Switch", "1");
         alsa_set_ctl("MIC1 Boost Volume", "2");
         alsa_set_ctl("MIC1 MIC1 On", "1");
         alsa_set_ctl("MIC2 MIC2 On", "1");
 
-        /* 3. Sortie Speaker (SMA1301) vs Handset (COD3035 EP) */
         alsa_set_ctl("AVC Bypass Mode", "1");
         alsa_set_ctl("DAC Gain", "150");
         alsa_set_ctl("DAC Soft Mute", "0");
