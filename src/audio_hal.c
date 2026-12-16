@@ -1,234 +1,267 @@
+#include "telephony.h"
+#include <alsa/asoundlib.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <pthread.h>
-#include <alsa/asoundlib.h>
-#include <alsa/pcm.h>
-#include "telephony.h"
 
-static pthread_t g_pcm_thread;
-static volatile int g_voice_pcm_running = 0;
+/*
+ * Configuration audio officielle extraite des binaires Samsung SM-A205W :
+ *   - /system/vendor/lib/hw/audio.primary.exynos7884B.so (pcm_config_vc_abox / pcm_config_vc_nb)
+ *   - /system/vendor/etc/mixer_paths.xml (baseband_link="4", baseband_capture_link="10", incall_nb-*)
+ *   - /system/vendor/etc/mixer_gains.xml (gain-incall_nb-handset, gain-incall_nb-speaker)
+ */
 
-static void alsa_set_ctl(const char *name, const char *val_str) {
-    snd_ctl_t *ctl = NULL;
-    snd_ctl_elem_id_t *id;
-    snd_ctl_elem_info_t *info;
-    snd_ctl_elem_value_t *val;
+static snd_pcm_t *pcm_rx_baseband = NULL; /* hw:0,4 PLAYBACK (baseband_link="4") */
+static snd_pcm_t *pcm_tx_baseband = NULL; /* hw:0,10 CAPTURE (baseband_capture_link="10") */
+static pthread_t pcm_keepalive_tid;
+static volatile bool voice_active = false;
+static bool desktop_audio_paused = false;
 
-    if (snd_ctl_open(&ctl, "hw:0", 0) < 0) return;
-
-    snd_ctl_elem_id_alloca(&id);
-    snd_ctl_elem_info_alloca(&info);
-    snd_ctl_elem_value_alloca(&val);
-
-    snd_ctl_elem_id_set_interface(id, SND_CTL_ELEM_IFACE_MIXER);
-    snd_ctl_elem_id_set_name(id, name);
-    snd_ctl_elem_info_set_id(info, id);
-
-    if (snd_ctl_elem_info(ctl, info) < 0) {
-        snd_ctl_close(ctl);
-        return;
+static void pause_desktop_audio(void) {
+    if (!desktop_audio_paused) {
+        system("killall -STOP pipewire wireplumber pulseaudio 2>/dev/null");
+        desktop_audio_paused = true;
     }
+}
 
-    snd_ctl_elem_value_set_id(val, id);
-    snd_ctl_elem_type_t type = snd_ctl_elem_info_get_type(info);
-    unsigned int count = snd_ctl_elem_info_get_count(info);
-
-    if (type == SND_CTL_ELEM_TYPE_BOOLEAN || type == SND_CTL_ELEM_TYPE_INTEGER) {
-        long v = strtol(val_str, NULL, 10);
-        for (unsigned int i = 0; i < count; i++)
-            snd_ctl_elem_value_set_integer(val, i, v);
-    } else if (type == SND_CTL_ELEM_TYPE_ENUMERATED) {
-        unsigned int items = snd_ctl_elem_info_get_items(info);
-        for (unsigned int item = 0; item < items; item++) {
-            snd_ctl_elem_info_set_item(info, item);
-            if (snd_ctl_elem_info(ctl, info) == 0) {
-                if (strcmp(snd_ctl_elem_info_get_item_name(info), val_str) == 0) {
-                    for (unsigned int i = 0; i < count; i++)
-                        snd_ctl_elem_value_set_enumerated(val, i, item);
-                    break;
-                }
-            }
-        }
+static void resume_desktop_audio(void) {
+    if (desktop_audio_paused) {
+        system("killall -CONT pipewire wireplumber pulseaudio 2>/dev/null");
+        desktop_audio_paused = false;
     }
-
-    snd_ctl_elem_write(ctl, val);
-    snd_ctl_close(ctl);
 }
 
-void audio_hal_apply_path(const char *path_name) {
-    fprintf(stderr, "[audio_hal] Chemin demande: %s\n", path_name);
+static void tinymix_set(const char *ctrl, const char *val) {
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "amixer -c 0 cset name='%s' '%s' >/dev/null 2>&1", ctrl, val);
+    system(cmd);
 }
 
-int audio_hal_init(const char *xml_path) {
-    (void)xml_path;
-    fprintf(stderr, "[audio_hal] Initialisation matrice Calliope A205W (hw:0)\n");
-    return 0;
+static void apply_samsung_voice_mixer(int speaker) {
+    tinymix_set("ABOX Sampling Rate Mixer", "48000");
+    tinymix_set("ABOX Sampling Rate Out1", "48000");
+    tinymix_set("ABOX Sampling Rate Out2", "48000");
+    tinymix_set("ABOX Sampling Rate Recp", "48000");
+    tinymix_set("ABOX Sampling Rate Inmux0", "48000");
+    tinymix_set("ABOX Sampling Rate Inmux1", "48000");
+
+    tinymix_set("ABOX SPUS ASRC0", "On");
+    tinymix_set("ABOX SPUS ASRC1", "On");
+    tinymix_set("ABOX SPUS ASRC2", "On");
+    tinymix_set("ABOX SPUS ASRC3", "On");
+    tinymix_set("ABOX SPUM ASRC0", "On");
+    tinymix_set("ABOX SPUM ASRC1", "On");
+    tinymix_set("ABOX SPUM ASRC2", "On");
+
+    tinymix_set("ADCL Mixer MIC1L Switch", "0");
+    tinymix_set("ADCR Mixer MIC1R Switch", "0");
+    tinymix_set("ADCL Mixer MIC2L Switch", "0");
+    tinymix_set("ADCR Mixer MIC2R Switch", "0");
+    tinymix_set("ADCL Mixer MIC3L Switch", "0");
+    tinymix_set("ADCR Mixer MIC3R Switch", "0");
+
+    if (speaker) {
+        /* incall_nb-speaker + gain-incall_nb-speaker + incall_nb-speaker-mic (dev-dual-invert-mic) */
+        tinymix_set("EP EP On", "0");
+        tinymix_set("HP HP On", "0");
+
+        tinymix_set("ABOX ERAP info Bypass On", "1");
+        tinymix_set("ABOX ERAP info DSM On", "0");
+        tinymix_set("ABOX NSRC3", "UAIF3");
+        tinymix_set("ABOX SPUS OUT7", "SIFS1");
+        tinymix_set("ABOX SIFS1", "SPUS OUT7");
+        tinymix_set("ABOX UAIF SPK3", "SIFS1");
+
+        tinymix_set("DAC Gain", "55");
+        tinymix_set("Speaker Volume", "119");
+        tinymix_set("ABOX Sound Type", "SPEAKER");
+
+        tinymix_set("ABOX NSRC1", "UAIF0");
+        tinymix_set("ADCL Mixer MIC2L Switch", "1");
+        tinymix_set("ADCR Mixer MIC1R Switch", "1");
+        tinymix_set("MIC1 MIC1 On", "1");
+        tinymix_set("MIC2 MIC2 On", "1");
+        tinymix_set("MIC1 Boost Volume", "1");
+        tinymix_set("MIC2 Boost Volume", "2");
+    } else {
+        /* incall_nb-handset + gain-incall_nb-handset + incall_nb-handset-mic (dev-dual-mic) */
+        tinymix_set("HP HP On", "0");
+        tinymix_set("ABOX ERAP info Bypass On", "0");
+        tinymix_set("ABOX UAIF SPK3", "RESERVED");
+        tinymix_set("ABOX SPUS OUT0", "SIFS0");
+        tinymix_set("ABOX UAIF SPK0", "SIFS0");
+        tinymix_set("EP EP On", "1");
+
+        tinymix_set("DAC Gain", "150");
+        tinymix_set("Earphone Volume", "0");
+        tinymix_set("ABOX Sound Type", "VOICE");
+
+        tinymix_set("ABOX NSRC1", "UAIF0");
+        tinymix_set("ADCL Mixer MIC1L Switch", "1");
+        tinymix_set("ADCR Mixer MIC2R Switch", "1");
+        tinymix_set("MIC1 MIC1 On", "1");
+        tinymix_set("MIC2 MIC2 On", "1");
+        tinymix_set("MIC3 MIC3 On", "0");
+        tinymix_set("MIC1 Boost Volume", "2");
+        tinymix_set("MIC2 Boost Volume", "2");
+    }
 }
 
-static snd_pcm_t *open_voice_dai(const char *dev, snd_pcm_stream_t dir) {
-    snd_pcm_t *pcm = NULL;
-    snd_pcm_hw_params_t *hw;
-    snd_pcm_format_t fmts[] = {
-        SND_PCM_FORMAT_S16_LE,
-        SND_PCM_FORMAT_S24_LE,
-        SND_PCM_FORMAT_S32_LE,
-        SND_PCM_FORMAT_S24_3LE
-    };
-    unsigned int rate = 48000;
-    unsigned int channels = 2;
+static snd_pcm_t *open_samsung_vc_pcm(const char *dev, snd_pcm_stream_t stream) {
+    snd_pcm_t *handle = NULL;
+    snd_pcm_hw_params_t *hw = NULL;
+    int err;
 
-    int err = snd_pcm_open(&pcm, dev, dir, SND_PCM_NONBLOCK);
-    if (err < 0) {
-        fprintf(stderr, "[audio_hal] open(%s) ignore: %s\n", dev, snd_strerror(err));
+    if ((err = snd_pcm_open(&handle, dev, stream, SND_PCM_NONBLOCK)) < 0) {
+        fprintf(stderr, "[audio_hal] snd_pcm_open(%s) err: %s\n", dev, snd_strerror(err));
         return NULL;
     }
 
     snd_pcm_hw_params_alloca(&hw);
-    snd_pcm_hw_params_any(pcm, hw);
-    snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED);
+    snd_pcm_hw_params_any(handle, hw);
+    snd_pcm_hw_params_set_access(handle, hw, SND_PCM_ACCESS_RW_INTERLEAVED);
+    snd_pcm_hw_params_set_format(handle, hw, SND_PCM_FORMAT_S16_LE);
 
-    snd_pcm_format_t chosen_fmt = SND_PCM_FORMAT_S16_LE;
-    for (size_t i = 0; i < 4; i++) {
-        if (snd_pcm_hw_params_test_format(pcm, hw, fmts[i]) == 0) {
-            chosen_fmt = fmts[i];
-            break;
+    unsigned int channels = 2;
+    snd_pcm_hw_params_set_channels_near(handle, hw, &channels);
+
+    unsigned int rate = 48000;
+    snd_pcm_hw_params_set_rate_near(handle, hw, &rate, 0);
+
+    snd_pcm_uframes_t period_size = 160;
+    unsigned int periods = 2;
+    snd_pcm_hw_params_set_period_size_near(handle, hw, &period_size, 0);
+    snd_pcm_hw_params_set_periods_near(handle, hw, &periods, 0);
+
+    if ((err = snd_pcm_hw_params(handle, hw)) < 0) {
+        fprintf(stderr, "[audio_hal] hw_params(%s) 160x2 err: %s -> tentative 480x4\n", dev, snd_strerror(err));
+        snd_pcm_hw_params_any(handle, hw);
+        snd_pcm_hw_params_set_access(handle, hw, SND_PCM_ACCESS_RW_INTERLEAVED);
+        snd_pcm_hw_params_set_format(handle, hw, SND_PCM_FORMAT_S16_LE);
+        channels = 2;
+        rate = 48000;
+        period_size = 480;
+        periods = 4;
+        snd_pcm_hw_params_set_channels_near(handle, hw, &channels);
+        snd_pcm_hw_params_set_rate_near(handle, hw, &rate, 0);
+        snd_pcm_hw_params_set_period_size_near(handle, hw, &period_size, 0);
+        snd_pcm_hw_params_set_periods_near(handle, hw, &periods, 0);
+
+        if ((err = snd_pcm_hw_params(handle, hw)) < 0) {
+            fprintf(stderr, "[audio_hal] hw_params(%s) echec final: %s\n", dev, snd_strerror(err));
+            snd_pcm_close(handle);
+            return NULL;
         }
     }
-    snd_pcm_hw_params_set_format(pcm, hw, chosen_fmt);
-    snd_pcm_hw_params_set_channels_near(pcm, hw, &channels);
-    snd_pcm_hw_params_set_rate_near(pcm, hw, &rate, 0);
 
-    err = snd_pcm_hw_params(pcm, hw);
-    if (err < 0) {
-        fprintf(stderr, "[audio_hal] hw_params(%s) ignore: %s\n", dev, snd_strerror(err));
-        snd_pcm_close(pcm);
-        return NULL;
-    }
-
-    snd_pcm_prepare(pcm);
-    if (dir == SND_PCM_STREAM_CAPTURE) {
-        snd_pcm_start(pcm);
-    }
-    fprintf(stderr, "[audio_hal] DAI %s ouvert (%u Hz, %u ch, fmt=%s)\n",
-            dev, rate, channels, snd_pcm_format_name(chosen_fmt));
-    return pcm;
+    snd_pcm_prepare(handle);
+    snd_pcm_start(handle);
+    fprintf(stderr, "[audio_hal] DAI %s ouvert OK (%u Hz, %u ch, period=%lu, periods=%u, S16_LE)\n",
+            dev, rate, channels, (unsigned long)period_size, periods);
+    return handle;
 }
 
-/* Ouvre les 4 DAI Calliope Android (hw:0,4, hw:0,10, hw:0,2, hw:0,11) */
-static void *voice_pcm_keepalive(void *arg) {
+static void *pcm_keepalive_thread(void *arg) {
     (void)arg;
-    snd_pcm_t *p_rx1 = open_voice_dai("hw:0,4", SND_PCM_STREAM_PLAYBACK);
-    snd_pcm_t *p_tx1 = open_voice_dai("hw:0,10", SND_PCM_STREAM_CAPTURE);
-    snd_pcm_t *p_rx2 = open_voice_dai("hw:0,2", SND_PCM_STREAM_PLAYBACK);
-    snd_pcm_t *p_tx2 = open_voice_dai("hw:0,11", SND_PCM_STREAM_CAPTURE);
-    unsigned char buf[960 * 8];
+    int16_t silence[320 * 2] = {0};
+    int16_t capture_buf[320 * 2];
 
-    while (g_voice_pcm_running) {
-        if (p_tx1) {
-            snd_pcm_sframes_t r = snd_pcm_readi(p_tx1, buf, 480);
-            if (r < 0 && r != -EAGAIN) {
-                snd_pcm_recover(p_tx1, (int)r, 1);
-                snd_pcm_start(p_tx1);
-            }
+    while (voice_active) {
+        if (pcm_rx_baseband) {
+            snd_pcm_sframes_t w = snd_pcm_writei(pcm_rx_baseband, silence, 160);
+            if (w == -EPIPE) snd_pcm_prepare(pcm_rx_baseband);
         }
-        if (p_tx2) {
-            snd_pcm_sframes_t r = snd_pcm_readi(p_tx2, buf, 480);
-            if (r < 0 && r != -EAGAIN) {
-                snd_pcm_recover(p_tx2, (int)r, 1);
-                snd_pcm_start(p_tx2);
-            }
+        if (pcm_tx_baseband) {
+            snd_pcm_sframes_t r = snd_pcm_readi(pcm_tx_baseband, capture_buf, 160);
+            if (r == -EPIPE) snd_pcm_prepare(pcm_tx_baseband);
         }
-        usleep(15000);
+        usleep(3000);
     }
-
-    if (p_tx1) { snd_pcm_drop(p_tx1); snd_pcm_close(p_tx1); }
-    if (p_tx2) { snd_pcm_drop(p_tx2); snd_pcm_close(p_tx2); }
-    if (p_rx1) { snd_pcm_drop(p_rx1); snd_pcm_close(p_rx1); }
-    if (p_rx2) { snd_pcm_drop(p_rx2); snd_pcm_close(p_rx2); }
     return NULL;
+}
+
+static void close_voice_pcms(void) {
+    if (voice_active) {
+        voice_active = false;
+        pthread_join(pcm_keepalive_tid, NULL);
+    }
+    if (pcm_rx_baseband) {
+        snd_pcm_drop(pcm_rx_baseband);
+        snd_pcm_close(pcm_rx_baseband);
+        pcm_rx_baseband = NULL;
+    }
+    if (pcm_tx_baseband) {
+        snd_pcm_drop(pcm_tx_baseband);
+        snd_pcm_close(pcm_tx_baseband);
+        pcm_tx_baseband = NULL;
+    }
+}
+
+void audio_hal_apply_path(const char *path_name) {
+    if (!path_name) return;
+    if (strstr(path_name, "speaker"))
+        apply_samsung_voice_mixer(1);
+    else if (strstr(path_name, "handset"))
+        apply_samsung_voice_mixer(0);
+}
+
+int audio_hal_init(const char *xml_path) {
+    (void)xml_path;
+    audio_hal_set_voice_call(0, 0);
+    return 0;
+}
+
+void audio_hal_set_mute(int mute) {
+    if (mute) {
+        tinymix_set("MIC1 MIC1 On", "0");
+        tinymix_set("MIC2 MIC2 On", "0");
+    } else if (voice_active) {
+        tinymix_set("MIC1 MIC1 On", "1");
+        tinymix_set("MIC2 MIC2 On", "1");
+    }
 }
 
 void audio_hal_set_voice_call(int active, int speaker) {
     if (active) {
-        if (g_voice_pcm_running) {
-            g_voice_pcm_running = 0;
-            pthread_join(g_pcm_thread, NULL);
-            usleep(50000);
+        pause_desktop_audio();
+        fprintf(stderr, "[audio_hal] Activation voix Samsung Calliope (%s)\n",
+                speaker ? "SPEAKER" : "HANDSET");
+        apply_samsung_voice_mixer(speaker);
+
+        if (!voice_active) {
+            pcm_rx_baseband = open_samsung_vc_pcm("hw:0,4", SND_PCM_STREAM_PLAYBACK);
+            pcm_tx_baseband = open_samsung_vc_pcm("hw:0,10", SND_PCM_STREAM_CAPTURE);
+            if (pcm_rx_baseband || pcm_tx_baseband) {
+                voice_active = true;
+                pthread_create(&pcm_keepalive_tid, NULL, pcm_keepalive_thread, NULL);
+            }
         }
-        fprintf(stderr, "[audio_hal] Activation voix Calliope (%s)\n", speaker ? "SPEAKER" : "HANDSET");
-        system("killall -STOP pipewire wireplumber 2>/dev/null || true");
-
-        alsa_set_ctl("ABOX Audio Mode", "IN_CALL");
-        alsa_set_ctl("ABOX SPUS ASRC0", "On");
-        alsa_set_ctl("ABOX SPUM ASRC2", "On");
-        alsa_set_ctl("ABOX ERAP info DSM On", "0");
-        alsa_set_ctl("ABOX UAIF SPK0", "SIFS0");
-        alsa_set_ctl("ABOX UAIF SPK2", "SIFS2");
-        alsa_set_ctl("ABOX UAIF SPK3", "SIFS1");
-        alsa_set_ctl("ABOX SPUS OUT7", "SIFS1");
-        alsa_set_ctl("ABOX SIFS1", "SPUS OUT7");
-        alsa_set_ctl("ABOX NSRC1", "UAIF0");
-        alsa_set_ctl("ABOX NSRC3", "UAIF3");
-
-        alsa_set_ctl("ADCL Mixer MIC1L Switch", "1");
-        alsa_set_ctl("ADCR Mixer MIC2R Switch", "1");
-        alsa_set_ctl("MIC1 Boost Volume", "2");
-        alsa_set_ctl("MIC1 MIC1 On", "1");
-        alsa_set_ctl("MIC2 MIC2 On", "1");
-
-        alsa_set_ctl("AVC Bypass Mode", "1");
-        alsa_set_ctl("DAC Gain", "150");
-        alsa_set_ctl("DAC Soft Mute", "0");
-        alsa_set_ctl("Force AMP Power Down", "0");
-
-        if (speaker) {
-            alsa_set_ctl("ABOX Sound Type", "SPEAKER");
-            alsa_set_ctl("ABOX ERAP info Bypass On", "1");
-            alsa_set_ctl("EP EP On", "0");
-            alsa_set_ctl("Speaker Mute Switch(1:muted_0:un)", "0");
-            alsa_set_ctl("Speaker Volume", "119");
-        } else {
-            alsa_set_ctl("ABOX Sound Type", "VOICE");
-            alsa_set_ctl("ABOX ERAP info Bypass On", "0");
-            alsa_set_ctl("Speaker Mute Switch(1:muted_0:un)", "1");
-            alsa_set_ctl("Earphone Volume", "10");
-            alsa_set_ctl("EP EP On", "1");
-        }
-
-        g_voice_pcm_running = 1;
-        pthread_create(&g_pcm_thread, NULL, voice_pcm_keepalive, NULL);
     } else {
-        if (!g_voice_pcm_running) return;
-        g_voice_pcm_running = 0;
-        pthread_join(g_pcm_thread, NULL);
-        usleep(50000);
+        fprintf(stderr, "[audio_hal] Restauration audio MEDIA Samsung\n");
+        close_voice_pcms();
 
-        fprintf(stderr, "[audio_hal] Restauration audio MEDIA SMA1301\n");
-        alsa_set_ctl("ABOX Audio Mode", "NORMAL");
-        alsa_set_ctl("MIC1 MIC1 On", "0");
-        alsa_set_ctl("MIC2 MIC2 On", "0");
-        alsa_set_ctl("ADCL Mixer MIC1L Switch", "0");
-        alsa_set_ctl("ADCR Mixer MIC2R Switch", "0");
-        alsa_set_ctl("EP EP On", "0");
-        alsa_set_ctl("AVC Bypass Mode", "0");
-        alsa_set_ctl("DAC Gain", "55");
-        alsa_set_ctl("ABOX Sound Type", "DEFAULT");
-        alsa_set_ctl("ABOX SPUS ASRC0", "Off");
-        alsa_set_ctl("ABOX SPUM ASRC2", "Off");
-        alsa_set_ctl("ABOX SPUS OUT0", "SIFS1");
-        alsa_set_ctl("ABOX SIFS1", "SPUS OUT0");
-        alsa_set_ctl("ABOX UAIF SPK3", "SIFS1");
-        alsa_set_ctl("Force AMP Power Down", "0");
-        alsa_set_ctl("Speaker Mute Switch(1:muted_0:un)", "0");
-        alsa_set_ctl("DAC Soft Mute", "0");
-        alsa_set_ctl("Speaker Volume", "119");
-        system("killall -CONT pipewire wireplumber 2>/dev/null || true");
+        tinymix_set("EP EP On", "0");
+        tinymix_set("HP HP On", "0");
+        tinymix_set("MIC1 MIC1 On", "0");
+        tinymix_set("MIC2 MIC2 On", "0");
+        tinymix_set("MIC3 MIC3 On", "0");
+        tinymix_set("ADCL Mixer MIC1L Switch", "0");
+        tinymix_set("ADCR Mixer MIC1R Switch", "0");
+        tinymix_set("ADCL Mixer MIC2L Switch", "0");
+        tinymix_set("ADCR Mixer MIC2R Switch", "0");
+
+        tinymix_set("ABOX ERAP info Bypass On", "1");
+        tinymix_set("ABOX ERAP info DSM On", "0");
+        tinymix_set("ABOX NSRC3", "UAIF3");
+        tinymix_set("ABOX SPUS OUT7", "SIFS1");
+        tinymix_set("ABOX SIFS1", "SPUS OUT7");
+        tinymix_set("ABOX UAIF SPK3", "SIFS1");
+        tinymix_set("ABOX Sound Type", "DEFAULT");
+
+        resume_desktop_audio();
     }
-}
-
-void audio_hal_set_mute(int mute) {
-    alsa_set_ctl("MIC1 MIC1 On", mute ? "0" : "1");
-    alsa_set_ctl("MIC2 MIC2 On", mute ? "0" : "1");
 }
