@@ -82,7 +82,7 @@ static void sync_modem_voice_audio(int active, int speaker) {
 }
 
 static void handle_rx_message(struct ipc_message *resp) {
-    int start_audio = 0, stop_audio = 0, speaker = 0;
+    int start_audio = 0, stop_audio = 0, speaker = 0, query_call_list = 0;
 
     fprintf(stderr, "[rx] cmd=0x%04x type=0x%02x aseq=0x%02x size=%zu\n",
             resp->command, resp->type, resp->aseq, resp->size);
@@ -110,13 +110,37 @@ static void handle_rx_message(struct ipc_message *resp) {
             break;
 
         case IPC_CALL_INCOMING:
+            fprintf(stderr, "[call] IPC_CALL_INCOMING recu!\n");
             snprintf(g_state.call_state, sizeof(g_state.call_state), "INCOMING");
+            query_call_list = 1;
             break;
+
+        case IPC_CALL_LIST: {
+            unsigned int count = ipc_call_list_response_count_extract(resp->data, resp->size);
+            fprintf(stderr, "[call] IPC_CALL_LIST count=%u\n", count);
+            for (unsigned int i = 0; i < count; i++) {
+                struct ipc_call_list_entry *entry = ipc_call_list_response_entry_extract(resp->data, resp->size, i);
+                char *num = ipc_call_list_response_entry_number_extract(resp->data, resp->size, i);
+                if (entry) {
+                    fprintf(stderr, "[call] entry[%u] idx=%u dir=0x%02x status=0x%02x num=%s\n",
+                            i, entry->idx, entry->direction, entry->status, num ? num : "");
+                    if (num && num[0] != '\0')
+                        snprintf(g_state.remote_number, sizeof(g_state.remote_number), "%s", num);
+                    if (entry->direction == IPC_CALL_DIRECTION_MT &&
+                        (entry->status == IPC_CALL_STATUS_WAITING || entry->status == IPC_CALL_STATUS_ALERTING)) {
+                        snprintf(g_state.call_state, sizeof(g_state.call_state), "INCOMING");
+                    }
+                }
+                if (num) free(num);
+            }
+            break;
+        }
 
         case IPC_CALL_STATUS:
             if (resp->size >= sizeof(struct ipc_call_status_data)) {
                 struct ipc_call_status_data *d = resp->data;
-                fprintf(stderr, "[call] status=0x%02x reason=0x%02x\n", d->status, d->reason);
+                fprintf(stderr, "[call] status=0x%02x reason=0x%02x state_actuel=%s\n",
+                        d->status, d->reason, g_state.call_state);
                 if (d->status == IPC_CALL_STATUS_CONNECTED) {
                     snprintf(g_state.call_state, sizeof(g_state.call_state), "ACTIVE");
                     start_audio = 1;
@@ -125,6 +149,11 @@ static void handle_rx_message(struct ipc_message *resp) {
                     snprintf(g_state.call_state, sizeof(g_state.call_state), "IDLE");
                     g_state.remote_number[0] = '\0';
                     stop_audio = 1;
+                } else if (d->status == IPC_CALL_STATUS_WAITING ||
+                           (strcmp(g_state.call_state, "IDLE") == 0 &&
+                            (d->status == IPC_CALL_STATUS_DIALING || d->status == IPC_CALL_STATUS_ALERTING))) {
+                    snprintf(g_state.call_state, sizeof(g_state.call_state), "INCOMING");
+                    query_call_list = 1;
                 }
             }
             break;
@@ -160,6 +189,10 @@ static void handle_rx_message(struct ipc_message *resp) {
             break;
     }
     pthread_mutex_unlock(&g_state.lock);
+
+    if (query_call_list) {
+        ipc_client_send(g_state.fmt_client, next_mseq(), IPC_CALL_LIST, IPC_TYPE_GET, NULL, 0);
+    }
 
     if (start_audio) {
         sync_modem_voice_audio(1, speaker);
@@ -221,7 +254,6 @@ static void *fmt_rx_loop(void *arg) {
             handle_rx_message(&resp);
             if (resp.data) free(resp.data);
         } else {
-            /* Eviter toute saturation CPU si poll() se reveille sans trame complete */
             usleep(20000);
         }
     }
@@ -340,6 +372,8 @@ static void process_cli_cmd(char *cmd) {
 }
 
 int main(void) {
+    setvbuf(stderr, NULL, _IONBF, 0);
+
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_signal;

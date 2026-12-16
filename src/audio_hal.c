@@ -24,7 +24,11 @@ static char *load_file_buf(const char *path) {
         fclose(f);
         return NULL;
     }
-    fread(buf, 1, (size_t)sz, f);
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf);
+        fclose(f);
+        return NULL;
+    }
     buf[sz] = '\0';
     fclose(f);
     return buf;
@@ -182,38 +186,47 @@ int audio_hal_init(const char *xml_path) {
     return 0;
 }
 
-/* Maintient les DAI baseband Calliope actifs sans injecter de silence sur la voie descendante */
+static snd_pcm_t *open_voice_pcm(const char *dev, snd_pcm_stream_t dir) {
+    snd_pcm_t *pcm = NULL;
+    int err = snd_pcm_open(&pcm, dev, dir, SND_PCM_NONBLOCK);
+    if (err < 0) {
+        fprintf(stderr, "[audio_hal] snd_pcm_open(%s) echoue: %s\n", dev, snd_strerror(err));
+        return NULL;
+    }
+    /* Le lien baseband Calliope fonctionne nativement en 16kHz ou 48kHz stereo S16_LE */
+    if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE,
+                           SND_PCM_ACCESS_RW_INTERLEAVED, 2, 16000, 1, 80000) < 0) {
+        if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE,
+                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 48000, 1, 80000) < 0) {
+            fprintf(stderr, "[audio_hal] snd_pcm_set_params(%s) echoue\n", dev);
+            snd_pcm_close(pcm);
+            return NULL;
+        }
+    }
+    snd_pcm_prepare(pcm);
+    return pcm;
+}
+
+/* Maintient les DAI baseband Calliope (hw:0,4 RX + hw:0,10 TX) actifs et les libere proprement */
 static void *voice_pcm_keepalive(void *arg) {
     (void)arg;
-    snd_pcm_t *pcm_rx = NULL;
-    snd_pcm_t *pcm_tx = NULL;
-    short cap_buf[960 * 2];
-
-    /* hw:0,4 (baseband_link) et hw:0,10 (baseband_capture_link) */
-    snd_pcm_open(&pcm_rx, "hw:0,4", SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK);
-    snd_pcm_open(&pcm_tx, "hw:0,10", SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK);
+    snd_pcm_t *pcm_rx = open_voice_pcm("hw:0,4", SND_PCM_STREAM_PLAYBACK);
+    snd_pcm_t *pcm_tx = open_voice_pcm("hw:0,10", SND_PCM_STREAM_CAPTURE);
+    short buf[640 * 2];
+    memset(buf, 0, sizeof(buf));
 
     if (pcm_rx) {
-        if (snd_pcm_set_params(pcm_rx, SND_PCM_FORMAT_S16_LE,
-                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 48000, 1, 80000) < 0) {
-            snd_pcm_set_params(pcm_rx, SND_PCM_FORMAT_S16_LE,
-                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 16000, 1, 80000);
-        }
-        snd_pcm_prepare(pcm_rx);
+        /* Amorcer le stream playback pour que samsung-abox active l'horloge I2S/UAIF RX */
+        snd_pcm_writei(pcm_rx, buf, 320);
+        snd_pcm_start(pcm_rx);
     }
     if (pcm_tx) {
-        if (snd_pcm_set_params(pcm_tx, SND_PCM_FORMAT_S16_LE,
-                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 48000, 1, 80000) < 0) {
-            snd_pcm_set_params(pcm_tx, SND_PCM_FORMAT_S16_LE,
-                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 16000, 1, 80000);
-        }
-        snd_pcm_prepare(pcm_tx);
         snd_pcm_start(pcm_tx);
     }
 
     while (g_voice_pcm_running) {
         if (pcm_tx) {
-            snd_pcm_sframes_t r = snd_pcm_readi(pcm_tx, cap_buf, 960);
+            snd_pcm_sframes_t r = snd_pcm_readi(pcm_tx, buf, 640);
             if (r < 0 && r != -EAGAIN) {
                 snd_pcm_recover(pcm_tx, (int)r, 1);
                 snd_pcm_start(pcm_tx);
@@ -222,20 +235,34 @@ static void *voice_pcm_keepalive(void *arg) {
         usleep(15000);
     }
 
-    if (pcm_tx) snd_pcm_close(pcm_tx);
-    if (pcm_rx) snd_pcm_close(pcm_rx);
+    /* Liberation propre obligatoire (snd_pcm_drop) pour debloquer le 2e appel sur samsung-abox */
+    if (pcm_tx) {
+        snd_pcm_drop(pcm_tx);
+        snd_pcm_close(pcm_tx);
+    }
+    if (pcm_rx) {
+        snd_pcm_drop(pcm_rx);
+        snd_pcm_close(pcm_rx);
+    }
     return NULL;
 }
 
 void audio_hal_set_voice_call(int active, int speaker) {
+    if (g_voice_pcm_running) {
+        g_voice_pcm_running = 0;
+        pthread_join(g_pcm_thread, NULL);
+        usleep(50000);
+    }
+
     if (active) {
-        if (g_voice_pcm_running) {
-            g_voice_pcm_running = 0;
-            pthread_join(g_pcm_thread, NULL);
-        }
-        apply_root_defaults(g_xml_paths);
         alsa_set_ctl("ABOX Audio Mode", "IN_CALL");
+        /* Routage Calliope CP Voice -> UAIF0 (COD3035X) */
+        alsa_set_ctl("ABOX SPUS OUT0", "SIFS0");
+        alsa_set_ctl("ABOX SIFS0", "SPUS OUT0");
+        alsa_set_ctl("ABOX UAIF SPK0", "SIFS0");
+
         if (speaker) {
+            alsa_set_ctl("EP EP On", "0");
             audio_hal_apply_path("incall_nb-speaker");
             audio_hal_apply_path("incall_nb-speaker-mic");
             audio_hal_apply_path("gain-incall-nb-speaker");
@@ -255,10 +282,7 @@ void audio_hal_set_voice_call(int active, int speaker) {
         g_voice_pcm_running = 1;
         pthread_create(&g_pcm_thread, NULL, voice_pcm_keepalive, NULL);
     } else {
-        if (g_voice_pcm_running) {
-            g_voice_pcm_running = 0;
-            pthread_join(g_pcm_thread, NULL);
-        }
+        alsa_set_ctl("EP EP On", "0");
         alsa_set_ctl("ABOX Audio Mode", "NORMAL");
         alsa_set_ctl("ABOX Sound Type", "MEDIA");
         apply_root_defaults(g_xml_paths);
