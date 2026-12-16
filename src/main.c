@@ -82,7 +82,7 @@ static void sync_modem_voice_audio(int active, int speaker) {
 }
 
 static void handle_rx_message(struct ipc_message *resp) {
-    int start_audio = 0, stop_audio = 0, speaker = 0;
+    int start_audio = 0, stop_audio = 0, speaker = 0, query_call_list = 0;
 
     fprintf(stderr, "[rx] cmd=0x%04x type=0x%02x aseq=0x%02x size=%zu\n",
             resp->command, resp->type, resp->aseq, resp->size);
@@ -112,7 +112,31 @@ static void handle_rx_message(struct ipc_message *resp) {
         case IPC_CALL_INCOMING:
             fprintf(stderr, "[call] IPC_CALL_INCOMING recu!\n");
             snprintf(g_state.call_state, sizeof(g_state.call_state), "INCOMING");
+            if (g_state.remote_number[0] == '\0')
+                snprintf(g_state.remote_number, sizeof(g_state.remote_number), "Appel entrant");
+            query_call_list = 1;
             break;
+
+        case IPC_CALL_LIST: {
+            unsigned int count = ipc_call_list_response_count_extract(resp->data, resp->size);
+            fprintf(stderr, "[call] IPC_CALL_LIST count=%u\n", count);
+            for (unsigned int i = 0; i < count; i++) {
+                struct ipc_call_list_entry *entry = ipc_call_list_response_entry_extract(resp->data, resp->size, i);
+                char *num = ipc_call_list_response_entry_number_extract(resp->data, resp->size, i);
+                if (entry) {
+                    fprintf(stderr, "[call] entry[%u] idx=%u dir=0x%02x status=0x%02x num=%s\n",
+                            i, entry->idx, entry->direction, entry->status, num ? num : "");
+                    if (num && num[0] != '\0')
+                        snprintf(g_state.remote_number, sizeof(g_state.remote_number), "%s", num);
+                    if (entry->direction == IPC_CALL_DIRECTION_MT &&
+                        (entry->status == IPC_CALL_STATUS_WAITING || entry->status == IPC_CALL_STATUS_ALERTING)) {
+                        snprintf(g_state.call_state, sizeof(g_state.call_state), "INCOMING");
+                    }
+                }
+                if (num) free(num);
+            }
+            break;
+        }
 
         case IPC_CALL_STATUS:
             if (resp->size >= sizeof(struct ipc_call_status_data)) {
@@ -127,11 +151,13 @@ static void handle_rx_message(struct ipc_message *resp) {
                     snprintf(g_state.call_state, sizeof(g_state.call_state), "IDLE");
                     g_state.remote_number[0] = '\0';
                     stop_audio = 1;
-                } else if (strcmp(g_state.call_state, "IDLE") == 0 &&
-                           d->status == IPC_CALL_STATUS_CONNECTING) {
-                    /* Le modem signale une phase de connexion; ne pas l'assimiler
-                     * automatiquement a un appel entrant sans indication IPC_CALL_INCOMING. */
-                    fprintf(stderr, "[call] connexion modem en attente de confirmation\n");
+                } else if (d->status == IPC_CALL_STATUS_WAITING ||
+                           (strcmp(g_state.call_state, "IDLE") == 0 &&
+                            (d->status == IPC_CALL_STATUS_DIALING || d->status == IPC_CALL_STATUS_ALERTING))) {
+                    snprintf(g_state.call_state, sizeof(g_state.call_state), "INCOMING");
+                    if (g_state.remote_number[0] == '\0')
+                        snprintf(g_state.remote_number, sizeof(g_state.remote_number), "Appel entrant");
+                    query_call_list = 1;
                 }
             }
             break;
@@ -167,6 +193,10 @@ static void handle_rx_message(struct ipc_message *resp) {
             break;
     }
     pthread_mutex_unlock(&g_state.lock);
+
+    if (query_call_list) {
+        ipc_client_send(g_state.fmt_client, next_mseq(), IPC_CALL_LIST, IPC_TYPE_GET, NULL, 0);
+    }
 
     if (start_audio) {
         sync_modem_voice_audio(1, speaker);
@@ -346,7 +376,12 @@ static void process_cli_cmd(char *cmd) {
 }
 
 int main(void) {
+    mkdir("/run", 0755);
+    mkdir("/var/log", 0755);
+    freopen("/var/log/a20-telephony.log", "a", stderr);
     setvbuf(stderr, NULL, _IONBF, 0);
+
+    fprintf(stderr, "=== Demarrage a20-telephony-daemon ===\n");
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -354,7 +389,6 @@ int main(void) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
 
-    mkdir("/run", 0755);
     audio_hal_init(MIXER_XML_PATH);
 
     g_state.fmt_client = ipc_client_create(IPC_CLIENT_TYPE_FMT);
@@ -387,6 +421,11 @@ int main(void) {
         .state = IPC_PWR_PHONE_STATE_REQUEST_NORMAL
     };
     ipc_client_send(g_state.fmt_client, next_mseq(), IPC_PWR_PHONE_STATE, IPC_TYPE_EXEC, &normal, sizeof(normal));
+
+    /* Activer le domaine CS+PS (0x03) comme dans a20-voice.c pour recevoir les appels entrants */
+    unsigned char domain = 0x03;
+    ipc_client_send(g_state.fmt_client, next_mseq(), IPC_NET_SERVICE_DOMAIN_CONFIG, IPC_TYPE_SET, &domain, 1);
+
     ipc_client_send(g_state.fmt_client, next_mseq(), IPC_SMS_DEVICE_READY, IPC_TYPE_SET, NULL, 0);
     ipc_client_send(g_state.fmt_client, next_mseq(), IPC_CALL_LIST, IPC_TYPE_GET, NULL, 0);
     ipc_client_send(g_state.fmt_client, next_mseq(), IPC_NET_SERVING_NETWORK, IPC_TYPE_GET, NULL, 0);

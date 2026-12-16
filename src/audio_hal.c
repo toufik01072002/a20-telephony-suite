@@ -1,38 +1,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ctype.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <alsa/asoundlib.h>
 #include <alsa/pcm.h>
 #include "telephony.h"
 
-static char *g_xml_paths = NULL;
-static char *g_xml_gains = NULL;
 static pthread_t g_pcm_thread;
 static volatile int g_voice_pcm_running = 0;
-
-static char *load_file_buf(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char *buf = malloc((size_t)sz + 1);
-    if (!buf) {
-        fclose(f);
-        return NULL;
-    }
-    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
-        free(buf);
-        fclose(f);
-        return NULL;
-    }
-    buf[sz] = '\0';
-    fclose(f);
-    return buf;
-}
 
 static void alsa_set_ctl(const char *name, const char *val_str) {
     snd_ctl_t *ctl = NULL;
@@ -81,168 +57,66 @@ static void alsa_set_ctl(const char *name, const char *val_str) {
     snd_ctl_close(ctl);
 }
 
-static int extract_attr(const char *tag, const char *attr, char *out, size_t out_sz) {
-    char key[64];
-    snprintf(key, sizeof(key), "%s=\"", attr);
-    const char *p = strstr(tag, key);
-    if (!p) return -1;
-    p += strlen(key);
-    const char *end = strchr(p, '"');
-    if (!end) return -1;
-    size_t len = (size_t)(end - p);
-    if (len >= out_sz) len = out_sz - 1;
-    memcpy(out, p, len);
-    out[len] = '\0';
-    return 0;
-}
-
-static void apply_root_defaults(const char *xml_buf) {
-    if (!xml_buf) return;
-    const char *first_path = strstr(xml_buf, "<path ");
-    if (!first_path) return;
-    const char *cur = xml_buf;
-    while (cur < first_path) {
-        const char *lt = strchr(cur, '<');
-        if (!lt || lt >= first_path) break;
-        const char *gt = strchr(lt, '>');
-        if (!gt || gt >= first_path) break;
-        size_t tag_len = (size_t)(gt - lt + 1);
-        if (tag_len < 512) {
-            char tag[512];
-            memcpy(tag, lt, tag_len);
-            tag[tag_len] = '\0';
-            if (strncmp(tag, "<ctl ", 5) == 0) {
-                char ctl_name[128], ctl_val[128];
-                if (extract_attr(tag, "name", ctl_name, sizeof(ctl_name)) == 0 &&
-                    extract_attr(tag, "value", ctl_val, sizeof(ctl_val)) == 0) {
-                    alsa_set_ctl(ctl_name, ctl_val);
-                }
-            }
-        }
-        cur = gt + 1;
-    }
-}
-
-static void apply_path_in_buf(const char *xml_buf, const char *path_name, int depth) {
-    if (!xml_buf || depth > 8) return;
-
-    char needle[128];
-    snprintf(needle, sizeof(needle), "<path name=\"%s\">", path_name);
-    const char *start = strstr(xml_buf, needle);
-    if (!start) return;
-
-    start += strlen(needle);
-    const char *end = strstr(start, "</path>");
-    if (!end) return;
-
-    const char *cur = start;
-    while (cur < end) {
-        const char *lt = strchr(cur, '<');
-        if (!lt || lt >= end) break;
-        const char *gt = strchr(lt, '>');
-        if (!gt || gt >= end) break;
-
-        size_t tag_len = (size_t)(gt - lt + 1);
-        if (tag_len < 512) {
-            char tag[512];
-            memcpy(tag, lt, tag_len);
-            tag[tag_len] = '\0';
-
-            if (strncmp(tag, "<path ", 6) == 0) {
-                char sub_name[128];
-                if (extract_attr(tag, "name", sub_name, sizeof(sub_name)) == 0) {
-                    apply_path_in_buf(g_xml_paths, sub_name, depth + 1);
-                    apply_path_in_buf(g_xml_gains, sub_name, depth + 1);
-                }
-            } else if (strncmp(tag, "<ctl ", 5) == 0) {
-                char ctl_name[128], ctl_val[128];
-                if (extract_attr(tag, "name", ctl_name, sizeof(ctl_name)) == 0 &&
-                    extract_attr(tag, "value", ctl_val, sizeof(ctl_val)) == 0) {
-                    alsa_set_ctl(ctl_name, ctl_val);
-                }
-            }
-        }
-        cur = gt + 1;
-    }
-}
-
 void audio_hal_apply_path(const char *path_name) {
-    fprintf(stderr, "[audio_hal] Application chemin Android: %s\n", path_name);
-    apply_path_in_buf(g_xml_paths, path_name, 0);
-    apply_path_in_buf(g_xml_gains, path_name, 0);
+    fprintf(stderr, "[audio_hal] Chemin demande: %s\n", path_name);
 }
 
 int audio_hal_init(const char *xml_path) {
-    g_xml_paths = load_file_buf(xml_path);
-    if (!g_xml_paths) {
-        perror("[audio_hal] Impossible d'ouvrir mixer_paths.xml");
-        return -1;
-    }
-    g_xml_gains = load_file_buf("/etc/telephony/mixer_gains.xml");
-    fprintf(stderr, "[audio_hal] %s charge (gains: %s)\n",
-            xml_path, g_xml_gains ? "OK" : "absent");
-
-    apply_root_defaults(g_xml_paths);
+    (void)xml_path;
+    fprintf(stderr, "[audio_hal] Initialisation matrice Calliope A205W (hw:0)\n");
     return 0;
 }
 
-static snd_pcm_t *open_voice_pcm(const char *dev, snd_pcm_stream_t dir) {
+static snd_pcm_t *open_cap_pcm(const char *dev) {
     snd_pcm_t *pcm = NULL;
-    int err = snd_pcm_open(&pcm, dev, dir, SND_PCM_NONBLOCK);
+    int err = snd_pcm_open(&pcm, dev, SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK);
     if (err < 0) {
         fprintf(stderr, "[audio_hal] snd_pcm_open(%s) echoue: %s\n", dev, snd_strerror(err));
         return NULL;
     }
-    /* Le lien baseband Calliope fonctionne nativement en 16kHz ou 48kHz stereo S16_LE */
     if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE,
                            SND_PCM_ACCESS_RW_INTERLEAVED, 2, 16000, 1, 80000) < 0) {
-        if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE,
-                               SND_PCM_ACCESS_RW_INTERLEAVED, 2, 48000, 1, 80000) < 0) {
-            fprintf(stderr, "[audio_hal] snd_pcm_set_params(%s) echoue\n", dev);
-            snd_pcm_close(pcm);
-            return NULL;
-        }
+        fprintf(stderr, "[audio_hal] snd_pcm_set_params(%s) echoue\n", dev);
+        snd_pcm_close(pcm);
+        return NULL;
     }
     snd_pcm_prepare(pcm);
+    snd_pcm_start(pcm);
     return pcm;
 }
 
-/* Maintient les DAI baseband Calliope (hw:0,4 RX + hw:0,10 TX) actifs et les libere proprement */
+/* Maintient les widgets DAPM Calliope actifs via hw:0,10 et hw:0,11 (identique a voice-audio.sh) */
 static void *voice_pcm_keepalive(void *arg) {
     (void)arg;
-    snd_pcm_t *pcm_rx = open_voice_pcm("hw:0,4", SND_PCM_STREAM_PLAYBACK);
-    snd_pcm_t *pcm_tx = open_voice_pcm("hw:0,10", SND_PCM_STREAM_CAPTURE);
+    snd_pcm_t *pcm10 = open_cap_pcm("hw:0,10");
+    snd_pcm_t *pcm11 = open_cap_pcm("hw:0,11");
     short buf[640 * 2];
-    memset(buf, 0, sizeof(buf));
-
-    if (pcm_rx) {
-        /* Amorcer le stream playback pour que samsung-abox active l'horloge I2S/UAIF RX */
-        snd_pcm_writei(pcm_rx, buf, 320);
-        snd_pcm_start(pcm_rx);
-    }
-    if (pcm_tx) {
-        snd_pcm_start(pcm_tx);
-    }
 
     while (g_voice_pcm_running) {
-        if (pcm_tx) {
-            snd_pcm_sframes_t r = snd_pcm_readi(pcm_tx, buf, 640);
+        if (pcm10) {
+            snd_pcm_sframes_t r = snd_pcm_readi(pcm10, buf, 640);
             if (r < 0 && r != -EAGAIN) {
-                snd_pcm_recover(pcm_tx, (int)r, 1);
-                snd_pcm_start(pcm_tx);
+                snd_pcm_recover(pcm10, (int)r, 1);
+                snd_pcm_start(pcm10);
+            }
+        }
+        if (pcm11) {
+            snd_pcm_sframes_t r = snd_pcm_readi(pcm11, buf, 640);
+            if (r < 0 && r != -EAGAIN) {
+                snd_pcm_recover(pcm11, (int)r, 1);
+                snd_pcm_start(pcm11);
             }
         }
         usleep(15000);
     }
 
-    /* Liberation propre obligatoire (snd_pcm_drop) pour debloquer le 2e appel sur samsung-abox */
-    if (pcm_tx) {
-        snd_pcm_drop(pcm_tx);
-        snd_pcm_close(pcm_tx);
+    if (pcm10) {
+        snd_pcm_drop(pcm10);
+        snd_pcm_close(pcm10);
     }
-    if (pcm_rx) {
-        snd_pcm_drop(pcm_rx);
-        snd_pcm_close(pcm_rx);
+    if (pcm11) {
+        snd_pcm_drop(pcm11);
+        snd_pcm_close(pcm11);
     }
     return NULL;
 }
@@ -255,39 +129,72 @@ void audio_hal_set_voice_call(int active, int speaker) {
     }
 
     if (active) {
+        fprintf(stderr, "[audio_hal] Activation voix Calliope (%s)\n", speaker ? "SPEAKER" : "HANDSET");
+        system("killall -STOP pipewire wireplumber 2>/dev/null || true");
+
+        /* 1. Matrice DSP Calliope (IN_CALL + ASRC vocal) */
         alsa_set_ctl("ABOX Audio Mode", "IN_CALL");
-        /* Routage Calliope CP Voice -> UAIF0 (COD3035X) */
-        alsa_set_ctl("ABOX SPUS OUT0", "SIFS0");
-        alsa_set_ctl("ABOX SIFS0", "SPUS OUT0");
+        alsa_set_ctl("ABOX SPUS ASRC0", "On");
+        alsa_set_ctl("ABOX SPUM ASRC2", "On");
+        alsa_set_ctl("ABOX ERAP info DSM On", "0");
         alsa_set_ctl("ABOX UAIF SPK0", "SIFS0");
+        alsa_set_ctl("ABOX UAIF SPK2", "SIFS2");
+        alsa_set_ctl("ABOX UAIF SPK3", "SIFS1");
+        alsa_set_ctl("ABOX SPUS OUT7", "SIFS1");
+        alsa_set_ctl("ABOX SIFS1", "SPUS OUT7");
+        alsa_set_ctl("ABOX NSRC1", "UAIF0");
+        alsa_set_ctl("ABOX NSRC3", "UAIF3");
+
+        /* 2. Micros MIC1 + MIC2 */
+        alsa_set_ctl("ADCL Mixer MIC1L Switch", "1");
+        alsa_set_ctl("ADCR Mixer MIC2R Switch", "1");
+        alsa_set_ctl("MIC1 Boost Volume", "2");
+        alsa_set_ctl("MIC1 MIC1 On", "1");
+        alsa_set_ctl("MIC2 MIC2 On", "1");
+
+        /* 3. Sortie Speaker (SMA1301) vs Handset (COD3035 EP) */
+        alsa_set_ctl("AVC Bypass Mode", "1");
+        alsa_set_ctl("DAC Gain", "150");
+        alsa_set_ctl("DAC Soft Mute", "0");
+        alsa_set_ctl("Force AMP Power Down", "0");
 
         if (speaker) {
+            alsa_set_ctl("ABOX Sound Type", "SPEAKER");
+            alsa_set_ctl("ABOX ERAP info Bypass On", "1");
             alsa_set_ctl("EP EP On", "0");
-            audio_hal_apply_path("incall_nb-speaker");
-            audio_hal_apply_path("incall_nb-speaker-mic");
-            audio_hal_apply_path("gain-incall-nb-speaker");
-            alsa_set_ctl("DAC Gain", "55");
-            alsa_set_ctl("Speaker Volume", "117");
+            alsa_set_ctl("Speaker Mute Switch(1:muted_0:un)", "0");
+            alsa_set_ctl("Speaker Volume", "119");
         } else {
-            audio_hal_apply_path("incall_nb-handset");
-            audio_hal_apply_path("incall_nb-handset-mic");
-            audio_hal_apply_path("gain-incall-nb-handset");
+            alsa_set_ctl("ABOX Sound Type", "VOICE");
+            alsa_set_ctl("ABOX ERAP info Bypass On", "0");
+            alsa_set_ctl("Speaker Mute Switch(1:muted_0:un)", "1");
+            alsa_set_ctl("Earphone Volume", "10");
             alsa_set_ctl("EP EP On", "1");
-            alsa_set_ctl("DAC Gain", "144");
-            alsa_set_ctl("Earphone Volume", "0");
         }
-        alsa_set_ctl("ADC1 Volume", "12");
-        alsa_set_ctl("ADC2 Volume", "12");
 
         g_voice_pcm_running = 1;
         pthread_create(&g_pcm_thread, NULL, voice_pcm_keepalive, NULL);
     } else {
-        alsa_set_ctl("EP EP On", "0");
+        fprintf(stderr, "[audio_hal] Restauration audio MEDIA SMA1301\n");
         alsa_set_ctl("ABOX Audio Mode", "NORMAL");
-        alsa_set_ctl("ABOX Sound Type", "MEDIA");
-        apply_root_defaults(g_xml_paths);
-        audio_hal_apply_path("speaker");
-        audio_hal_apply_path("gain-media-speaker");
+        alsa_set_ctl("MIC1 MIC1 On", "0");
+        alsa_set_ctl("MIC2 MIC2 On", "0");
+        alsa_set_ctl("ADCL Mixer MIC1L Switch", "0");
+        alsa_set_ctl("ADCR Mixer MIC2R Switch", "0");
+        alsa_set_ctl("EP EP On", "0");
+        alsa_set_ctl("AVC Bypass Mode", "0");
+        alsa_set_ctl("DAC Gain", "55");
+        alsa_set_ctl("ABOX Sound Type", "DEFAULT");
+        alsa_set_ctl("ABOX SPUS ASRC0", "Off");
+        alsa_set_ctl("ABOX SPUM ASRC2", "Off");
+        alsa_set_ctl("ABOX SPUS OUT0", "SIFS1");
+        alsa_set_ctl("ABOX SIFS1", "SPUS OUT0");
+        alsa_set_ctl("ABOX UAIF SPK3", "SIFS1");
+        alsa_set_ctl("Force AMP Power Down", "0");
+        alsa_set_ctl("Speaker Mute Switch(1:muted_0:un)", "0");
+        alsa_set_ctl("DAC Soft Mute", "0");
+        alsa_set_ctl("Speaker Volume", "119");
+        system("killall -CONT pipewire wireplumber 2>/dev/null || true");
     }
 }
 
